@@ -43,6 +43,14 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('hotkey:toggle', handler);
   },
 
+  // 关窗保护：主进程在录制中拦下关闭动作，通知渲染进程先收尾
+  onCloseRequest: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on('app:close-request', handler);
+    return () => ipcRenderer.removeListener('app:close-request', handler);
+  },
+  confirmClose: () => ipcRenderer.send('app:close-confirmed'),
+
   // 诊断日志（渲染进程 → 主进程）
   log: (message, level = 'info') => ipcRenderer.send('diag:log', { message: String(message), level })
 });

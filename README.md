@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 5ba25ecb08c7cc705ebb8a749ffaf277_23c9524a041611f2a542525400999e63
+    ReservedCode1: hTvF7Vb29bdjx8MVPbR8vbNPte7HuWqV5dO8s6bIEMVeUDpSV9jL3zz1j1G2uSefs3/lqBUJAJ48NDO6HSkpyK9tczkAtiwCHExMB8MWFT81pvtfEmO8Mfjx46UeHOLIxJ6xDoSMTFopBUmGuEzCD3z/DvL1QX0D3IMMcFj7yjownaGa+DxT6x3urXU=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 5ba25ecb08c7cc705ebb8a749ffaf277_23c9524a041611f2a542525400999e63
+    ReservedCode2: hTvF7Vb29bdjx8MVPbR8vbNPte7HuWqV5dO8s6bIEMVeUDpSV9jL3zz1j1G2uSefs3/lqBUJAJ48NDO6HSkpyK9tczkAtiwCHExMB8MWFT81pvtfEmO8Mfjx46UeHOLIxJ6xDoSMTFopBUmGuEzCD3z/DvL1QX0D3IMMcFj7yjownaGa+DxT6x3urXU=
+---
+
 # Screen Recorder
 
 > 一个不用安装、不用登录、打开就能录的 Windows 桌面录屏工具。
@@ -25,6 +36,38 @@
 | **文件名模板** | 用 `{date}{time}{source}` 等占位符自定义命名，录十条也不会出现 `新建文件夹(3)` |
 | **无遥测** | 不上传、不统计、不联网校验，断网可用（见 [SECURITY.md](SECURITY.md)） |
 
+### 和 OBS / Game Bar / ShareX 的差别
+
+| | 本工具 | OBS Studio | Xbox Game Bar | ShareX |
+| --- | --- | --- | --- | --- |
+| 上手成本 | 双击即用，开箱就是录屏 | 需要懂场景 / 源 / 编码器 | 最低，但绑定游戏栏 | 偏截图，配置项多 |
+| 系统声 + 麦克风混音 | 内置，不需要虚拟声卡 | 需要自己搭音频源 | 一般只能二选一 | 需要虚拟声卡 |
+| 单窗口采集 | 支持（依赖 WGC） | 支持 | 支持，限前台应用 | 有限 |
+| 录制前预览 | 支持 | 支持 | 支持 | 弱 |
+| 免安装 | 是，绿色文件夹 | 否 | 系统自带 | 否 |
+| 长录内存占用 | 恒定（流式写盘） | 恒定 | 恒定 | 一般 |
+| 直播 / 场景切换 | 不做 | 强项 | 否 | 否 |
+
+定位差别一句话：**不追功能广度，只把「打开 → 录 → 发出去」这条最短路径做扎实**。
+OBS 的门槛和系统工具的缺功能，两头都避开。
+
+## 能录什么，不能录什么
+
+采集发生在**当前登录用户的交互桌面**这一层，边界由采集器决定，不是配置问题：
+
+| 场景 | 能否录制 | 说明 |
+| --- | --- | --- |
+| 整个桌面 / 多显示器合成画面 | 能 | DXGI Desktop Duplication |
+| 单个应用窗口 | 视环境 | Windows Graphics Capture；远程桌面会话、受保护窗口、部分驱动下会失败，此时改选整屏 |
+| 系统声音（扬声器输出） | 能 | WASAPI loopback，无需虚拟声卡 |
+| 麦克风，或两者混音 | 能 | AudioContext 内混成单轨 |
+| 锁屏、登录界面、UAC 提权弹窗 | 不能 | 属于安全桌面，采集器拿不到；录制会停在最后一帧，程序会给出提示 |
+| 受 DRM / OPM 保护的播放内容 | 可能失败 | 可能录到黑帧，取决于播放器与保护等级 |
+| 关机 / 重启 / 蓝屏过程 | 不能 | 进程已经不在 |
+| 另一台机器、无本地 GUI 的会话 | 不能 | 采集的是本机会话画面 |
+
+一句话口径：**录的是「你在自己电脑屏幕上看到的画面」，不是「系统底层发生的一切」。**
+
 ## 快速开始
 
 ### 方式一：下载即用（推荐）
@@ -40,7 +83,7 @@
 需要 Node.js 18+。
 
 ```powershell
-git clone https://github.com/<your-name>/screen-recorder.git
+git clone https://github.com/edmundteekl-my/screen-recorder.git
 cd screen-recorder
 npm install
 npm start
@@ -168,12 +211,16 @@ $env:SR_CAPTURE="D:\tmp\ui.png"
 
 ## Roadmap
 
-- [ ] 区域录制（拖框选一块屏幕）
-- [ ] 录制中暂停 / 续录
-- [ ] 转码进度条（当前只有「转码中…」）
-- [ ] 鼠标高亮与点击波纹
-- [ ] 多音轨分离（系统声与麦克风各一条，便于后期调音量）
-- [ ] 用 `electron-builder` 出带签名的安装包
+完整分阶段计划与验收方式见 [docs/ROADMAP.md](docs/ROADMAP.md)。当前状态：
+
+- [x] 录制前实时预览、文件名模板
+- [x] 采集源断开（拔屏 / 窗口关闭）自动收尾并保存
+- [x] 录制中关窗保护：先保存再退出
+- [x] 开录前输出目录可写性与剩余空间预检
+- [ ] **P1 录制正确性**：暂停续录、区域录制、DPI 校正、loopback 音轨保活、多显示器单选
+- [ ] **P2 文件与磁盘**：分段录制、崩溃恢复、写入压力自适应、转码重试
+- [ ] **P3 体验**：转码进度条、托盘悬浮计时、鼠标高亮、中英界面切换
+- [ ] **P4 发布**：推送远端、Release + SHA256、打包体积优化、代码签名
 
 ## 贡献
 
@@ -184,3 +231,4 @@ $env:SR_CAPTURE="D:\tmp\ui.png"
 [MIT](LICENSE)。可自由用于商业项目，保留版权声明即可。
 
 第三方组件：Electron（MIT）、Chromium（BSD 等）、ffmpeg（LGPL/GPL，由用户自行安装，本仓库不分发其二进制）。
+*（内容由AI生成，仅供参考）*

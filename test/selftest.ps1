@@ -4,6 +4,8 @@
   [string]$Audio   = "none",                # none | system | mic | mix
   [string]$Pattern = "rec_{date}_{time}",
   [int]$WaitSeconds = 16,
+  # 录制中直接请求关闭窗口，验证「关窗保护」能否把录制收尾成可播放文件
+  [switch]$Close,
   [string]$LogPath = "$env:TEMP\sr-selftest.log"
 )
 
@@ -26,6 +28,7 @@ $env:SR_SELFTEST_SOURCE  = $Source
 $env:SR_SELFTEST_AUDIO   = $Audio
 $env:SR_SELFTEST_PATTERN = $Pattern
 $env:SR_LOG              = $LogPath
+if ($Close) { $env:SR_SELFTEST_CLOSE = "1" } else { Remove-Item Env:\SR_SELFTEST_CLOSE -ErrorAction SilentlyContinue }
 
 if (Test-Path $LogPath) { Remove-Item $LogPath -Force }
 

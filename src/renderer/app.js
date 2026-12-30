@@ -738,13 +738,50 @@ async function startRecording() {
       toast('录制异常：' + (ev.error?.message || '未知错误'), true);
     };
 
-    // 采集被外部终止（例如切换显示器布局）
-    outStream.getVideoTracks()[0].addEventListener('ended', () => {
+    // 采集被外部终止（切显示器布局、拔掉外接屏、被录窗口关闭）：轨道会直接 ended，
+    // 此时不主动收尾，MediaRecorder 会停在最后一帧，用户以为还在录。
+    const videoTrack = outStream.getVideoTracks()[0];
+    videoTrack.addEventListener('ended', () => {
       if (state.recording) {
-        toast('采集源已断开，正在保存…');
+        dlog('video track ended → 自动停止并保存', 'warn');
+        toast('采集源已断开（显示器或窗口已关闭），正在保存…');
         stopRecording();
       }
     });
+
+    // mute ≠ ended：锁屏、显示器休眠、切到受保护内容时画面会静下来，但录制并不会停，
+    // 用户可能半小时后才发现录了一整段静帧。这里给出明确提示并落日志。
+    let mutedSince = 0;
+    videoTrack.addEventListener('mute', () => {
+      mutedSince = Date.now();
+      dlog('video track muted（锁屏 / 显示器休眠 / 受保护内容）', 'warn');
+      if (state.recording) toast('采集画面已暂停（锁屏或显示器休眠），录制仍在继续');
+    });
+    videoTrack.addEventListener('unmute', () => {
+      if (mutedSince) {
+        dlog(`video track unmuted，暂停时长 ${Math.round((Date.now() - mutedSince) / 1000)}s`, 'warn');
+        mutedSince = 0;
+      }
+      if (state.recording) toast('采集画面已恢复');
+    });
+
+    // 分辨率/帧率被系统改动（拖到不同缩放比的显示器、切换显示模式）不会中断录制，
+    // MediaRecorder 会沿用首个分片的参数，成片尺寸未必等于当前屏幕。只记录，不打断。
+    let lastSize = '';
+    const noteTrackSize = () => {
+      const s = videoTrack.getSettings ? videoTrack.getSettings() : {};
+      const sig = `${s.width || '?'}x${s.height || '?'}@${s.frameRate ? Math.round(s.frameRate) : '?'}`;
+      if (sig !== lastSize) {
+        if (lastSize) dlog(`采集参数变化: ${lastSize} → ${sig}`, 'warn');
+        else dlog(`采集参数: ${sig}`);
+        lastSize = sig;
+      }
+    };
+    noteTrackSize();
+    state.sizeWatch = setInterval(() => {
+      if (!state.recording) return;
+      noteTrackSize();
+    }, 2000);
 
     recorder.start(CHUNK_INTERVAL_MS);
 
@@ -779,7 +816,7 @@ async function startRecording() {
 }
 
 /* ------------------------------------------------------------------ 停止 */
-async function stopRecording() {
+async function stopRecording(options = {}) {
   if (!state.recording || !state.recorder) return;
 
   const recorder = state.recorder;
@@ -840,7 +877,11 @@ async function stopRecording() {
     const info = await showResult(result);
     setStatus('已保存');
 
-    if (state.settings.autoConvertMp4 && !result.filePath.toLowerCase().endsWith('.mp4')) {
+    if (
+      options.convert !== false &&
+      state.settings.autoConvertMp4 &&
+      !result.filePath.toLowerCase().endsWith('.mp4')
+    ) {
       await convertToMp4(result.filePath);
     }
     return info;
@@ -852,6 +893,10 @@ async function stopRecording() {
 
 /* ------------------------------------------------------------------ 清理 */
 async function cleanupMedia() {
+  if (state.sizeWatch) {
+    clearInterval(state.sizeWatch);
+    state.sizeWatch = null;
+  }
   await stopPreview();
 
   if (state.displayStream) {
@@ -1028,10 +1073,27 @@ function bindEvents() {
     else startRecording();
   });
 
-  // 关窗前若在录制，先收口
+  // 关窗收尾：主进程在录制中会拦下 close 动作，等这里把流完整收完再放行。
+  // 不能只靠 beforeunload 的 recorder.stop()——那只是把最后一批数据排进事件队列，
+  // 进程随即退出，分片来不及回传、主进程写流也没 end，留下的就是打不开的半截文件。
+  window.api.onCloseRequest(async () => {
+    dlog('close-request received', 'warn');
+    setStatus('正在保存并退出…');
+    try {
+      // 关闭流程里不转码：1080p 转码可能要几十秒，用户会以为窗口卡死。
+      // 保留 WebM 原件，下次启动照样能在结果栏里补转。
+      await stopRecording({ convert: false });
+    } catch (err) {
+      dlog('close 收尾失败: ' + (err?.message || err), 'error');
+    }
+    window.api.confirmClose();
+  });
+
+  // 兜底：非正常卸载路径（Ctrl+R 重载、渲染进程异常）也让录制停一下
   window.addEventListener('beforeunload', () => {
     if (state.recording) {
       try { state.recorder?.stop(); } catch { /* ignore */ }
+      window.api.confirmClose();
     }
   });
 }

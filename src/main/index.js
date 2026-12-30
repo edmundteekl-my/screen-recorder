@@ -91,6 +91,29 @@ let isRecording = false;
 let writeError = null;
 /** 录制期间持有的 powerSaveBlocker id，防止中途睡眠导致采集中断 */
 let powerBlockerId = null;
+/** 关窗放行标记：录制中收到关闭请求时不立即退出，先让渲染进程把流收尾 */
+let allowClose = false;
+/** 关窗收尾超时定时器（渲染进程卡死时的兜底） */
+let closeFallbackTimer = null;
+
+/** 开录前要求的最小可用空间，低于此值直接拒绝（一段 1080p 长录很容易吃掉几个 GB） */
+const MIN_FREE_BYTES = 500 * 1024 * 1024;
+
+/**
+ * 取输出目录所在卷的剩余空间（字节）。取不到返回 null，由调用方跳过检查。
+ * Node 20 起 fs.statfsSync 在 Windows 可用，比调 PowerShell 轻得多。
+ */
+function freeDiskSpace(dir) {
+  try {
+    const st = fs.statfsSync(dir);
+    const free = Number(st.bavail) * Number(st.bsize);
+    return Number.isFinite(free) ? free : null;
+  } catch (err) {
+    log('statfs failed:', err.message);
+    return null;
+  }
+}
+
 
 function acquirePowerBlocker() {
   if (powerBlockerId !== null) return;
@@ -362,9 +385,56 @@ function createWindow() {
     }
   });
 
+  // 关窗保护：录制中被关窗，如果直接退出，渲染进程的 MediaRecorder 只来得及排队
+  // 最后一批分片，主进程的写流还没 end 就被进程退出带走 —— 用户得到一个打不开的
+  // 半截文件。这里拦住关闭动作，让渲染进程走完整的「停止 → 回传 → end 写流」，
+  // 完成后再放行。渲染进程若卡住，超时兜底强收，避免窗口关不掉。
+  mainWindow.on('close', (event) => {
+    if (allowClose || !isRecording || !mainWindow || mainWindow.isDestroyed()) return;
+    event.preventDefault();
+    log('close requested while recording → 先收尾');
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    try {
+      mainWindow.webContents.send('app:close-request');
+    } catch (err) {
+      log('close-request send failed:', err.message);
+    }
+    if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
+    closeFallbackTimer = setTimeout(() => {
+      closeFallbackTimer = null;
+      log('close fallback fired: 渲染进程未在 12s 内完成收尾，强制结束');
+      forceCloseAfterTimeout();
+    }, 12000);
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
+
+/**
+ * 渲染进程未按时确认关闭时的兜底：自己把写流关掉，再放行退出，
+ * 至少保证已写入的分片是完整可播放的 WebM 尾部。
+ */
+function forceCloseAfterTimeout() {
+  allowClose = true;
+  try {
+    if (writeStream) {
+      isRecording = false;
+      releasePowerBlocker();
+      try {
+        writeStream.end();
+      } catch {
+        /* ignore */
+      }
+      writeStream = null;
+    }
+  } catch (err) {
+    log('force close write end failed:', err.message);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
 }
 
 /**
@@ -433,6 +503,19 @@ async function runSelfTest() {
   log('calling start()');
   const startRet = await js('window.__sr.start().then(() => "started").catch((e) => "ERR:" + e.message)');
   log('start() ->', startRet);
+
+  // 关窗保护验证（SR_SELFTEST_CLOSE=1）：录制中请求关闭窗口，期望被拦下 →
+  // 渲染进程走完整收尾 → 主进程 end 写流 → 放行退出，成片可播放。
+  if (process.env.SR_SELFTEST_CLOSE === '1') {
+    await new Promise((r) => setTimeout(r, 4000));
+    log('snapshot#before-close:', await js('JSON.stringify(window.__sr.snapshot())'));
+    log('calling mainWindow.close()（验证关窗保护）');
+    mainWindow.close();
+    await new Promise((r) => setTimeout(r, 9000));
+    log('window alive after close:', !!(mainWindow && !mainWindow.isDestroyed()));
+    log('=== SELF TEST END ===');
+    return;
+  }
 
   await new Promise((r) => setTimeout(r, 4500));
 
@@ -594,6 +677,24 @@ ipcMain.handle('recording:begin', (_e, payload) => {
   const dir = (payload && payload.outputDir) || settings.outputDir || DEFAULT_OUTPUT_DIR;
 
   fs.mkdirSync(dir, { recursive: true });
+
+  // 目录建得出来不代表写得进去：U 盘拔出、权限被收回、盘符指向只读介质都会在
+  // 几十秒后才以 chunk 写入失败的形式暴露，那时用户已经白录一段。开录前先探一次。
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+  } catch (err) {
+    throw new Error(
+      `输出目录不可写：${dir}（${err.code || err.message}）。请在设置里换一个目录再开始。`
+    );
+  }
+
+  const free = freeDiskSpace(dir);
+  if (free !== null && free < MIN_FREE_BYTES) {
+    throw new Error(
+      `输出目录所在磁盘剩余空间不足：仅剩 ${(free / 1024 / 1024).toFixed(0)} MB，` +
+        `至少需要 ${(MIN_FREE_BYTES / 1024 / 1024).toFixed(0)} MB。请清理磁盘或更换目录。`
+    );
+  }
 
   const mime = (payload && payload.mimeType) || 'video/webm';
   const ext = extFromMime(mime);
@@ -794,6 +895,17 @@ ipcMain.handle('settings:get', () => {
 });
 
 ipcMain.handle('settings:set', (_e, patch) => persistSettings(patch || {}));
+
+// 渲染进程已完成收尾，放行关闭
+ipcMain.on('app:close-confirmed', () => {
+  if (closeFallbackTimer) {
+    clearTimeout(closeFallbackTimer);
+    closeFallbackTimer = null;
+  }
+  allowClose = true;
+  log('close confirmed by renderer → 退出');
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+});
 
 // 窗口最小化 / 还原（录制期间收进托盘区）
 ipcMain.handle('window:minimize', () => {

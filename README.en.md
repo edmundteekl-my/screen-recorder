@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 5ba25ecb08c7cc705ebb8a749ffaf277_263a1c0b041611f2a542525400999e63
+    ReservedCode1: 5epjz1hHAecIcEMe4TE0T/cgifWwZrMPrtq7WlbJyaMvyLPYKlouGp2Mhk2Jrv6PffyZ0x9YlKPUoqSw7fVgoKPDfNnRX+iqSqN/dfSLON81d9Edkuz/RpdlBJjuZD6F83ZG4R3sRfQQ72zdjhoH7erem7MZln/OEJOLHHpPAsxQbjltmV898EQHXCE=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 5ba25ecb08c7cc705ebb8a749ffaf277_263a1c0b041611f2a542525400999e63
+    ReservedCode2: 5epjz1hHAecIcEMe4TE0T/cgifWwZrMPrtq7WlbJyaMvyLPYKlouGp2Mhk2Jrv6PffyZ0x9YlKPUoqSw7fVgoKPDfNnRX+iqSqN/dfSLON81d9Edkuz/RpdlBJjuZD6F83ZG4R3sRfQQ72zdjhoH7erem7MZln/OEJOLHHpPAsxQbjltmV898EQHXCE=
+---
+
 # Screen Recorder
 
 > A portable Windows screen recorder. No install, no login, no telemetry — just open it and record.
@@ -24,6 +35,35 @@ Most recorders sit at one of two extremes: OBS-class power with a steep learning
 | **Filename templates** | Name files with `{date}{time}{source}` placeholders instead of `untitled(3).webm`. |
 | **No telemetry** | No uploads, no analytics, no network calls. Works offline. |
 
+### How it differs from OBS / Game Bar / ShareX
+
+| | This tool | OBS Studio | Xbox Game Bar | ShareX |
+| --- | --- | --- | --- | --- |
+| Time to first recording | Double-click, ready to record | Scenes, sources, encoders to learn | Lowest, but tied to the Game Bar | Screenshot-first, many options |
+| System audio + mic mix | Built in, no virtual cable | Requires manual audio setup | Usually either/or | Requires virtual cable |
+| Single-window capture | Yes (WGC) | Yes | Yes, foreground app only | Limited |
+| Preview before recording | Yes | Yes | Yes | Weak |
+| Portable (no install) | Yes, a plain folder | No | Bundled with Windows | No |
+| Memory during long recordings | Constant (streamed to disk) | Constant | Constant | Average |
+| Live streaming / scene switching | Not supported | Its strength | No | No |
+
+In one line: **it optimises the shortest path — open, record, send — instead of feature breadth.**
+
+## What it can and cannot record
+
+Capture happens at the **interactive desktop of the logged-in user**. The boundaries below come from the capture layer, not from configuration:
+
+| Scenario | Recordable | Notes |
+| --- | --- | --- |
+| Full desktop / combined multi-monitor | Yes | DXGI Desktop Duplication |
+| A single application window | Environment-dependent | Windows Graphics Capture; fails on RDP sessions, protected windows and some drivers — fall back to full screen |
+| System audio (speaker output) | Yes | WASAPI loopback, no virtual cable |
+| Microphone, or a mix of both | Yes | Mixed into one track inside an `AudioContext` |
+| Lock screen, sign-in UI, UAC prompts | No | Secure desktop; recording stalls on the last frame and the app tells you |
+| DRM / OPM-protected playback | May fail | Possibly black frames, depending on the player and protection level |
+| Shutdown / reboot / BSOD | No | The process is gone |
+| Another machine or a session without a local GUI | No | It captures the local session |
+
 ## Quick start
 
 **Option 1 — download and run.** Grab `ScreenRecorder-<version>-win-x64.zip` from [Releases](../../releases), unzip, double-click `ScreenRecorder.exe`. Output lands in `output\` next to the exe.
@@ -33,7 +73,7 @@ Most recorders sit at one of two extremes: OBS-class power with a steep learning
 **Option 2 — from source** (Node.js 18+):
 
 ```powershell
-git clone https://github.com/<your-name>/screen-recorder.git
+git clone https://github.com/edmundteekl-my/screen-recorder.git
 cd screen-recorder
 npm install
 npm start
@@ -118,6 +158,19 @@ $env:SR_SELFTEST_PATTERN="rec_{date}_{time}"
 # or simply: npm run selftest
 ```
 
+## Roadmap
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the staged plan and acceptance criteria. Status:
+
+- [x] Live preview before recording, filename templates
+- [x] Auto-finish when the capture source disappears (monitor unplugged, window closed)
+- [x] Close guard: finish and save the recording before the window exits
+- [x] Output folder writability and free-space pre-check
+- [ ] **P1 correctness**: pause/resume, region capture, DPI correction, loopback keep-alive, per-monitor selection
+- [ ] **P2 files & disk**: segmented recording, crash recovery, adaptive bitrate, transcode retry
+- [ ] **P3 experience**: transcode progress, tray/overlay timer, cursor highlight, UI i18n
+- [ ] **P4 release**: push remote, Release with SHA256, size optimisation, code signing
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Note that `pack.ps1` must stay pure ASCII — Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI, and non-ASCII characters break quote pairing.
@@ -127,3 +180,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Note that `pack.ps1` must stay pure ASCI
 [MIT](LICENSE). Commercial use allowed; keep the copyright notice.
 
 Third-party: Electron (MIT), Chromium (BSD and others), ffmpeg (LGPL/GPL — installed by the user, not distributed here).
+*（内容由AI生成，仅供参考）*
