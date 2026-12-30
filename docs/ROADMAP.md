@@ -110,14 +110,16 @@ AIGC:
 
 - [x] **关联远端并首次推送**：远端 `https://github.com/edmundteekl-my/screen-recorder.git`，
       分支 `main`，0.4.0 一并推送。
-- [ ] **打 tag + Release**：`v0.3.0` 附 `ScreenRecorder-0.3.0-win-x64.zip` 与 `SHA256SUMS.txt`，
-      正文引用 CHANGELOG 对应段落。
-- [ ] **打包体积优化**：Electron 运行时占大头，评估 `electron-builder` 的 asar + 裁剪
-      locales / 无用 DLL，目标 < 120 MB。
+- [x] **打 tag + Release**：`v0.4.0` 附 `ScreenRecorder-0.4.0-win-x64.zip`（98.2 MB）与
+      `SHA256SUMS.txt`，正文引用 CHANGELOG 对应段落。
+- [x] **打包体积优化**：`pack.ps1` 增加 locales 裁剪（仅保留 `en-US` / `zh-CN`），
+      打包目录 264.9 MB → 226.5 MB，发行 zip 98.2 MB，达成 < 120 MB 目标。
+      未引入 `electron-builder`，保持打包脚本零外部依赖。
 - [ ] **可选 ffmpeg 自动获取**：首次转码时提示可从官方构建下载并放到 `bin/`，
-      不默认捆绑（许可证与体积双重考虑）。
+      不默认捆绑（许可证与体积双重考虑）。—— 未做，需先定「引导下载」还是「捆绑」。
 - [ ] **演示 GIF / 短视频**：放在 README 顶部，比截图更能说明「预览 + 模板」的价值。
-- [ ] **代码签名**：需要证书，暂时以 SmartScreen 说明替代。
+      —— 未做，等素材：自制窗口级录制或用户提供片段后再补。
+- [x] **代码签名**：暂无证书，已在 `README.md` / `README.en.md` 给出 SmartScreen 说明替代。
 
 ---
 

@@ -72,7 +72,9 @@ OBS 的门槛和系统工具的缺功能，两头都避开。
 
 ### 方式一：下载即用（推荐）
 
-到 [Releases](../../releases) 下载 `ScreenRecorder-<版本>-win-x64.zip`，解压后双击 `ScreenRecorder.exe`。
+到 [v0.4.0 Release](../../releases/tag/v0.4.0) 下载 `ScreenRecorder-0.4.0-win-x64.zip`（98.2 MB），解压后双击 `ScreenRecorder.exe`。
+
+同页附 `SHA256SUMS.txt`，下载后可用 `Get-FileHash .\ScreenRecorder-0.4.0-win-x64.zip -Algorithm SHA256` 核对哈希。
 
 免安装包内已内置 Electron 运行时，整个文件夹可以原样拷到别的 Windows 机器上使用。录制文件默认落在 exe 同级的 `output\`。
 

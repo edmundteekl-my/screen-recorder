@@ -19,6 +19,11 @@
 - 多段录制的结果条按段展示，可逐段打开或重试转码。
 - 自测脚本新增 `-SegmentSeconds / -SegmentMB / -RecordSeconds / -Repair / -LowDiskMB / -BadFfmpeg / -DeleteOriginal`，覆盖分段、崩溃修复、低磁盘、转码失败、原件删除五条链路。
 
+### 发布
+
+- 发布 `v0.4.0`：免安装包 `ScreenRecorder-0.4.0-win-x64.zip`（98.2 MB）与 `SHA256SUMS.txt`。
+- `pack.ps1` 增加 locales 裁剪（仅保留 `en-US` / `zh-CN`），打包目录 264.9 MB → 226.5 MB，发行 zip 98.2 MB。
+
 ## [0.3.0] - 2026-12-30
 
 ### 新增
