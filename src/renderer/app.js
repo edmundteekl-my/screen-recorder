@@ -44,7 +44,16 @@ const state = {
   timerHandle: null,
   totalBytes: 0,
   lastResult: null,
-  busy: false
+  busy: false,
+
+  // ---- P2：分段录制 ----
+  // 当前录制的输出流：切段时复用它重开 MediaRecorder，采集链路不中断
+  outStream: null,
+  effectiveMime: '',
+  currentBitrateMbps: 0,
+  segment: { index: 0, rotating: false, pendingBitrate: 0 },
+  // 上次异常中断残留的 .part
+  recoveryParts: []
 };
 
 /* ------------------------------------------------------------------ DOM */
@@ -69,6 +78,15 @@ const el = {
   btnOpenDir: $('btn-open-dir'),
   optMinimize: $('opt-minimize'),
   optAutoConvert: $('opt-autoconvert'),
+
+  // P2：分段 / 原件保留 / 崩溃恢复
+  segmentMinutes: $('segment-minutes'),
+  segmentSize: $('segment-size'),
+  keepOriginal: $('keep-original'),
+  optAdaptive: $('opt-adaptive'),
+  recoveryBar: $('recovery-bar'),
+  recoveryText: $('recovery-text'),
+  btnRepair: $('btn-repair'),
 
   resultBar: $('result-bar'),
   resultName: $('result-name'),
@@ -503,6 +521,12 @@ function applySettingsToUI() {
   el.micField.hidden = !(s.audioMode === 'mic' || s.audioMode === 'mix');
   el.optPreview.checked = s.previewEnabled !== false;
 
+  // P2：分段阈值 / 原件保留 / 写盘压力自适应
+  el.segmentMinutes.value = String(s.segmentMinutes || 0);
+  el.segmentSize.value = String(s.segmentSizeMB || 0);
+  el.keepOriginal.value = s.keepOriginalAfterConvert || 'keep';
+  el.optAdaptive.checked = s.adaptiveBitrate !== false;
+
   // 输入框正在编辑时不要被回填覆盖，否则光标会跳
   if (document.activeElement !== el.filenamePattern) {
     el.filenamePattern.value = s.filenamePattern || '';
@@ -609,6 +633,147 @@ async function buildOutputStream(displayStream) {
   return new MediaStream(tracks);
 }
 
+/* ------------------------------------------------------------------ 编码器 */
+/** 按码率建一个 MediaRecorder 并挂好分片回传；返回实际生效的 mime */
+function createRecorderForSession(stream, bitrateMbps, tag = 'seg#1') {
+  const mimeType = pickMimeType();
+  const videoBitsPerSecond = Math.round(bitrateMbps * 1_000_000);
+
+  const options = { videoBitsPerSecond, audioBitsPerSecond: 192_000 };
+  if (mimeType) options.mimeType = mimeType;
+
+  dlog(`creating MediaRecorder (${tag}): requested=${mimeType || 'default'} vbps=${videoBitsPerSecond}`);
+
+  let recorder;
+  try {
+    recorder = new MediaRecorder(stream, options);
+    dlog(`MediaRecorder ok (${tag}): ${recorder.mimeType}`);
+  } catch (err) {
+    dlog(`MediaRecorder primary failed (${tag}): ${err?.name} ${err?.message}`, 'warn');
+    recorder = new MediaRecorder(stream, { videoBitsPerSecond });
+    dlog(`MediaRecorder fallback ok (${tag}): ${recorder.mimeType}`, 'warn');
+  }
+
+  // 分片流式回传：累计字节跨段保留，用于显示录了多大
+  let chunkCount = 0;
+  recorder.ondataavailable = async (ev) => {
+    if (!ev.data || ev.data.size === 0) return;
+    state.totalBytes += ev.data.size;
+    chunkCount += 1;
+    if (chunkCount <= 3 || chunkCount % 5 === 0) {
+      dlog(`${tag} chunk#${chunkCount}: ${ev.data.size} bytes (cumulative ${state.totalBytes})`);
+    }
+    try {
+      const buf = await ev.data.arrayBuffer();
+      window.api.pushChunk(new Uint8Array(buf));
+    } catch (err) {
+      dlog('chunk push failed: ' + (err?.message || err), 'error');
+    }
+  };
+
+  recorder.onerror = (ev) => {
+    console.error('recorder error', ev);
+    toast('录制异常：' + (ev.error?.message || '未知错误'), true);
+  };
+
+  state.recorder = recorder;
+  return recorder.mimeType || mimeType || 'video/webm';
+}
+
+/** 停掉一个 recorder 实例，并等它把最后一批分片吐出来 */
+function stopRecorderInstance(recorder) {
+  return new Promise((resolve) => {
+    if (!recorder) return resolve();
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    recorder.addEventListener('stop', done, { once: true });
+    try { recorder.requestData(); } catch { /* ignore */ }
+    try { recorder.stop(); } catch { done(); }
+    setTimeout(done, 3000);
+  });
+}
+
+/**
+ * 切到下一段。
+ * 必须在渲染进程这边停掉并重建 MediaRecorder：WebM 每段都要有自己的 EBML 头，
+ * 只在主进程换个写流的话，第 2 段之后是无法播放的裸数据。
+ * 输出流（屏幕采集 + 音频混音）保持不动，所以切段不黑屏、不重新申请采集权限。
+ */
+async function rotateSegment(reason = 'time') {
+  if (!state.recording || !state.recorder || state.segment.rotating || !state.outStream) {
+    return null;
+  }
+
+  state.segment.rotating = true;
+  const prev = state.recorder;
+  state.recorder = null;
+
+  try {
+    await stopRecorderInstance(prev);
+    // 等最后一批分片抵达主进程，否则这一段结尾会缺数据
+    await sleep(SEEK_DELAY_MS);
+
+    const res = await window.api.nextSegment({ reason });
+    if (!res || !res.ok) {
+      dlog('next-segment failed: ' + JSON.stringify(res), 'error');
+      await finalizeSessionAfterError('切段失败，已停止录制并保存已有内容');
+      return null;
+    }
+
+    state.segment.index = res.segmentIndex;
+
+    const nextBitrate =
+      state.segment.pendingBitrate > 0 ? state.segment.pendingBitrate : state.currentBitrateMbps;
+    state.segment.pendingBitrate = 0;
+    state.currentBitrateMbps = nextBitrate;
+
+    const mime = createRecorderForSession(state.outStream, nextBitrate, `seg#${res.segmentIndex}`);
+    state.effectiveMime = mime;
+    state.recorder.start(CHUNK_INTERVAL_MS);
+
+    dlog(
+      `segment #${res.segmentIndex} opened → ${res.fileName} @ ${nextBitrate}Mbps (reason=${reason})`
+    );
+    toast(
+      reason === 'pressure'
+        ? `磁盘写入跟不上，已降码率至 ${nextBitrate}Mbps 并切到第 ${res.segmentIndex} 段`
+        : `已切到第 ${res.segmentIndex} 段（${reason === 'size' ? '单文件达到大小上限' : '单段达到时长上限'}）`
+    );
+    return res;
+  } catch (err) {
+    dlog('rotateSegment failed: ' + (err?.message || err), 'error');
+    await finalizeSessionAfterError('切段异常，已停止录制并保存已有内容');
+    return null;
+  } finally {
+    state.segment.rotating = false;
+  }
+}
+
+/** 切段链路出错时的兜底：把已写进磁盘的部分正常收尾，别把整场录制一起丢掉 */
+async function finalizeSessionAfterError(message) {
+  if (!state.recording && !state.recorder) {
+    if (message) toast(message, true);
+    return;
+  }
+  state.recording = false;
+  try {
+    const result = await window.api.endRecording();
+    if (result && result.filePath) await showResult(result);
+  } catch (err) {
+    dlog('end after error failed: ' + (err?.message || err), 'error');
+  }
+  stopTimer();
+  await cleanupMedia();
+  resetControls();
+  setStatus('已保存（异常收尾）');
+  setTimeout(() => startPreview({ silent: true }), 400);
+  if (message) toast(message, true);
+}
+
 /* ------------------------------------------------------------------ 开始 */
 async function startRecording() {
   if (state.recording || state.busy) return;
@@ -685,28 +850,16 @@ async function startRecording() {
       `outStream ready: video=${outStream.getVideoTracks().length} audio=${outStream.getAudioTracks().length}`
     );
 
-    // 编码器
-    const mimeType = pickMimeType();
-    const videoBitsPerSecond = state.settings.bitrateMbps * 1_000_000;
+    // 编码器 + 建写流
+    state.totalBytes = 0;
+    state.currentBitrateMbps = state.settings.bitrateMbps;
+    // 每场录制从第 1 段起算；rotating 标记防止并发切段
+    state.segment = { index: 1, rotating: false, pendingBitrate: 0 };
 
-    let recorder;
-    const options = { videoBitsPerSecond, audioBitsPerSecond: 192_000 };
-    if (mimeType) options.mimeType = mimeType;
+    const effectiveMime = createRecorderForSession(outStream, state.currentBitrateMbps, 'seg#1');
+    state.outStream = outStream;
+    state.effectiveMime = effectiveMime;
 
-    dlog(`creating MediaRecorder: requested=${mimeType || 'default'} vbps=${videoBitsPerSecond}`);
-
-    try {
-      recorder = new MediaRecorder(outStream, options);
-      dlog(`MediaRecorder ok: ${recorder.mimeType}`);
-    } catch (err) {
-      dlog(`MediaRecorder primary failed: ${err?.name} ${err?.message}`, 'warn');
-      recorder = new MediaRecorder(outStream, { videoBitsPerSecond });
-      dlog(`MediaRecorder fallback ok: ${recorder.mimeType}`, 'warn');
-    }
-
-    const effectiveMime = recorder.mimeType || mimeType || 'video/webm';
-
-    // 建写流
     const session = await window.api.beginRecording({
       mimeType: effectiveMime,
       outputDir: state.settings.outputDir,
@@ -714,29 +867,6 @@ async function startRecording() {
       sourceName: source.name || ''
     });
     dlog('session begun: ' + JSON.stringify(session));
-
-    // 分片流式回传
-    state.totalBytes = 0;
-    let chunkCount = 0;
-    recorder.ondataavailable = async (ev) => {
-      if (!ev.data || ev.data.size === 0) return;
-      state.totalBytes += ev.data.size;
-      chunkCount += 1;
-      if (chunkCount <= 3 || chunkCount % 5 === 0) {
-        dlog(`chunk#${chunkCount}: ${ev.data.size} bytes (cumulative ${state.totalBytes})`);
-      }
-      try {
-        const buf = await ev.data.arrayBuffer();
-        window.api.pushChunk(new Uint8Array(buf));
-      } catch (err) {
-        dlog('chunk push failed: ' + (err?.message || err), 'error');
-      }
-    };
-
-    recorder.onerror = (ev) => {
-      console.error('recorder error', ev);
-      toast('录制异常：' + (ev.error?.message || '未知错误'), true);
-    };
 
     // 采集被外部终止（切显示器布局、拔掉外接屏、被录窗口关闭）：轨道会直接 ended，
     // 此时不主动收尾，MediaRecorder 会停在最后一帧，用户以为还在录。
@@ -783,9 +913,8 @@ async function startRecording() {
       noteTrackSize();
     }, 2000);
 
-    recorder.start(CHUNK_INTERVAL_MS);
+    state.recorder.start(CHUNK_INTERVAL_MS);
 
-    state.recorder = recorder;
     state.recording = true;
     state.startedAt = Date.now();
 
@@ -817,6 +946,10 @@ async function startRecording() {
 
 /* ------------------------------------------------------------------ 停止 */
 async function stopRecording(options = {}) {
+  // 切段正在进行：等它落定再收尾，否则两边会抢同一个 recorder
+  if (state.segment.rotating) {
+    for (let i = 0; i < 20 && state.segment.rotating; i += 1) await sleep(250);
+  }
   if (!state.recording || !state.recorder) return;
 
   const recorder = state.recorder;
@@ -827,18 +960,7 @@ async function stopRecording(options = {}) {
   window.api.restoreWindow();
 
   try {
-    await new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      recorder.addEventListener('stop', done, { once: true });
-      try { recorder.requestData(); } catch { /* ignore */ }
-      try { recorder.stop(); } catch { done(); }
-      setTimeout(done, 3000);
-    });
+    await stopRecorderInstance(recorder);
   } catch (err) {
     console.warn('stop error', err);
   }
@@ -917,6 +1039,10 @@ async function cleanupMedia() {
   }
   state.recorder = null;
   state.totalBytes = 0;
+  state.outStream = null;
+  state.effectiveMime = '';
+  state.currentBitrateMbps = 0;
+  state.segment = { index: 0, rotating: false, pendingBitrate: 0 };
 }
 
 function resetControls() {
@@ -929,50 +1055,201 @@ function resetControls() {
   el.previewWrap.classList.remove('disabled');
 }
 
+/* ------------------------------------------------------------------ 崩溃恢复 */
+/** 启动时扫描上次异常中断留下的 .part；只提示，不自动改名，避免误动正在写入的文件 */
+async function checkRecoveryParts() {
+  try {
+    const res = await window.api.listRecoveryParts();
+    const parts = (res && res.parts) || [];
+    if (!parts.length) {
+      el.recoveryBar.hidden = true;
+      return;
+    }
+
+    state.recoveryParts = parts;
+    const total = parts.reduce((sum, p) => sum + (p.size || 0), 0);
+    el.recoveryText.textContent =
+      parts.length === 1
+        ? `检测到上次未正常收尾的录制：${parts[0].fileName}（${formatBytes(total)}）`
+        : `检测到 ${parts.length} 个上次未正常收尾的录制文件，共 ${formatBytes(total)}`;
+    el.recoveryBar.hidden = false;
+    dlog(`recovery parts found: ${parts.length}, ${total} bytes`, 'warn');
+  } catch (err) {
+    dlog('recovery scan failed: ' + (err?.message || err), 'warn');
+  }
+}
+
+/** 把残留 .part 恢复成可播放文件；修不了的如实报出来，不假装成功 */
+async function repairRecoveryParts() {
+  const parts = state.recoveryParts || [];
+  if (!parts.length) {
+    el.recoveryBar.hidden = true;
+    return;
+  }
+
+  el.btnRepair.disabled = true;
+  const original = el.btnRepair.textContent;
+  el.btnRepair.textContent = '修复中…';
+  setStatus('正在修复残留录制…');
+
+  const ok = [];
+  const failed = [];
+
+  try {
+    for (let i = 0; i < parts.length; i += 1) {
+      el.btnRepair.textContent = `修复中 ${i + 1}/${parts.length}`;
+      let res = null;
+      try {
+        res = await window.api.repairPart(parts[i].filePath);
+      } catch (err) {
+        res = { ok: false, reason: err?.message || String(err) };
+      }
+      if (res && res.ok) ok.push(res);
+      else failed.push({ fileName: parts[i].fileName, reason: res?.reason || '未知原因' });
+    }
+
+    if (ok.length) {
+      const first = ok[0];
+      toast(
+        ok.length > 1
+          ? `已恢复 ${ok.length} 个文件，均在输出目录`
+          : `已恢复：${first.fileName}${first.fixedPath ? '（已重封装补齐索引）' : ''}`
+      );
+      await showResult({
+        filePath: first.filePath,
+        fileName: first.fileName,
+        size: first.size || 0,
+        segments:
+          ok.length > 1
+            ? ok.map((r) => ({
+                filePath: r.filePath,
+                fileName: r.fileName,
+                size: r.size || 0
+              }))
+            : undefined
+      });
+      setStatus('已保存');
+    }
+
+    if (failed.length) {
+      dlog(
+        `repair failed: ${failed.map((f) => `${f.fileName}:${f.reason}`).join(', ')}`,
+        'warn'
+      );
+      toast(`有 ${failed.length} 个文件无法恢复：${failed[0].reason}`, true);
+    }
+
+    state.recoveryParts = [];
+    el.recoveryBar.hidden = true;
+  } finally {
+    el.btnRepair.disabled = false;
+    el.btnRepair.textContent = original;
+  }
+}
+
 /* ------------------------------------------------------------------ 结果 */
 async function showResult(result) {
   state.lastResult = result;
 
-  el.resultName.textContent = result.fileName || result.filePath;
-  el.resultMeta.textContent = `${formatBytes(result.size)} · ${result.filePath}`;
+  const segs = Array.isArray(result.segments) ? result.segments : [];
+  const multi = segs.length > 1;
+  const first = multi ? segs[0] : result;
+  const totalSize = multi
+    ? segs.reduce((sum, s) => sum + (s.size || 0), 0)
+    : result.size || 0;
+
+  el.resultName.textContent = multi
+    ? `${segs.length} 段 · ${first.fileName || first.filePath}`
+    : first.fileName || first.filePath;
+  el.resultMeta.textContent = multi
+    ? `共 ${segs.length} 段 · ${formatBytes(totalSize)} · 末段 ${segs[segs.length - 1].fileName || ''}`
+    : `${formatBytes(totalSize)} · ${first.filePath}`;
   el.resultBar.hidden = false;
 
-  const isWebm = /\.(webm|mkv)$/i.test(result.filePath);
+  // 多段时按钮以首段为入口，其余同名 _partN 文件就在同一目录
+  const isWebm = /\.(webm|mkv)$/i.test(first.filePath);
   el.btnConvert.hidden = !isWebm;
 
-  await window.api.notifyDone({ filePath: result.filePath });
+  await window.api.notifyDone({ filePath: first.filePath });
   return result;
 }
 
-async function convertToMp4(filePath) {
+async function convertToMp4(targetPath) {
+  const current = state.lastResult || {};
+  const segs =
+    Array.isArray(current.segments) && current.segments.length > 1 ? current.segments : null;
+  const list = (
+    segs ? segs.map((s) => s.filePath) : [targetPath || current.filePath]
+  ).filter(Boolean);
+  if (!list.length) return;
+
   el.btnConvert.disabled = true;
   const original = el.btnConvert.textContent;
-  el.btnConvert.textContent = '转码中…';
-  setStatus('ffmpeg 转码中…');
+  el.btnConvert.textContent = segs ? `转码中 1/${list.length}` : '转码中…';
+  setStatus(segs ? `ffmpeg 转码中…（1/${list.length}）` : 'ffmpeg 转码中…');
+
+  const converted = [];
+  const failed = [];
 
   try {
-    const res = await window.api.convertToMp4(filePath);
-    if (res && res.ok) {
-      if (res.skipped) {
+    for (let i = 0; i < list.length; i += 1) {
+      if (segs) {
+        el.btnConvert.textContent = `转码中 ${i + 1}/${list.length}`;
+        setStatus(`ffmpeg 转码中…（${i + 1}/${list.length}）`);
+      }
+
+      let res = null;
+      try {
+        res = await window.api.convertToMp4(list[i]);
+      } catch (err) {
+        res = { ok: false, reason: err?.message || String(err) };
+      }
+
+      if (res && res.ok) converted.push(res);
+      // 单段失败不影响其余段：原件已经保留，用户可点「重试转码」补
+      else failed.push({ filePath: list[i], reason: res?.reason || '未知原因' });
+    }
+
+    if (!failed.length) {
+      const firstOk = converted[0];
+      const totalSize = converted.reduce((sum, r) => sum + (r.size || 0), 0);
+      const allSkipped = converted.every((r) => r.skipped);
+
+      if (allSkipped && converted.length === 1) {
         toast('已是 MP4，无需转换');
       } else {
-        toast('已转码：' + res.fileName);
+        toast(
+          converted.length > 1
+            ? `已转码 ${converted.length} 段`
+            : '已转码：' + firstOk.fileName
+        );
         await showResult({
-          filePath: res.filePath,
-          fileName: res.fileName,
-          size: res.size || 0
+          filePath: firstOk.filePath,
+          fileName: firstOk.fileName,
+          size: totalSize,
+          segments:
+            converted.length > 1
+              ? converted.map((r) => ({
+                  filePath: r.filePath,
+                  fileName: r.fileName,
+                  size: r.size || 0
+                }))
+              : undefined
         });
       }
       setStatus('已保存');
     } else {
-      const reason = res?.reason || '未知原因';
+      const first = failed[0];
+      dlog(`convert failed (${failed.length}/${list.length}): ${first.reason}`, 'warn');
       toast(
-        reason === 'ffmpeg-not-found'
+        first.reason === 'ffmpeg-not-found'
           ? '未找到 ffmpeg，请先安装或加入 PATH'
-          : `转码失败：${reason}`,
+          : `转码失败：${first.reason}（原件已保留，可点「重试转码」）`,
         true
       );
-      setStatus('就绪');
+      setStatus(
+        segs ? `转码完成 ${converted.length}/${list.length}，失败段的原件已保留` : '就绪'
+      );
     }
   } catch (err) {
     toast('转码失败：' + (err?.message || err), true);
@@ -1014,6 +1291,59 @@ function bindEvents() {
   el.optAutoConvert.addEventListener('change', () =>
     patchSettings({ autoConvertMp4: el.optAutoConvert.checked })
   );
+
+  // P2：分段阈值（0 = 不限制）、原件保留策略、写盘压力自适应
+  el.segmentMinutes.addEventListener('change', () =>
+    patchSettings({ segmentMinutes: Number(el.segmentMinutes.value) })
+  );
+  el.segmentSize.addEventListener('change', () =>
+    patchSettings({ segmentSizeMB: Number(el.segmentSize.value) })
+  );
+  el.keepOriginal.addEventListener('change', () =>
+    patchSettings({ keepOriginalAfterConvert: el.keepOriginal.value })
+  );
+  el.optAdaptive.addEventListener('change', () =>
+    patchSettings({ adaptiveBitrate: el.optAdaptive.checked })
+  );
+
+  el.btnRepair.addEventListener('click', repairRecoveryParts);
+
+  // 到点/到大小：主进程只负责判定，真正切段必须由这里重开 MediaRecorder
+  window.api.onSegmentReached((payload) => {
+    if (!state.recording) return;
+    rotateSegment(payload.reason || 'time');
+  });
+
+  // 写盘持续 backpressure：降一档码率并切新段，别等写失败才报错
+  window.api.onPressure((payload) => {
+    if (!state.recording || !state.recorder) return;
+    if (state.settings.adaptiveBitrate === false) {
+      toast('磁盘写入跟不上，建议降低码率或换用更快的磁盘', true);
+      return;
+    }
+    const target = Math.max(4, Math.round(state.currentBitrateMbps / 2));
+    if (target >= state.currentBitrateMbps) {
+      toast('磁盘写入跟不上，已是最低码率，建议更换输出目录', true);
+      return;
+    }
+    dlog(
+      `pressure: queued=${payload?.queued ?? '?'} bytes → 降码率 ${state.currentBitrateMbps} → ${target}Mbps`,
+      'warn'
+    );
+    state.segment.pendingBitrate = target;
+    rotateSegment('pressure');
+  });
+
+  // 磁盘快满：先把已录内容完整收尾，再提示，不能让写流写着写着断掉
+  window.api.onLowDisk((payload) => {
+    if (!state.recording) return;
+    dlog(`low disk: free=${payload?.free ?? '?'} dir=${payload?.dir || '?'}`, 'warn');
+    toast(
+      `磁盘剩余空间不足（${formatBytes(payload?.free || 0)}），正在保存并停止录制`,
+      true
+    );
+    stopRecording();
+  });
 
   el.btnChooseDir.addEventListener('click', async () => {
     const res = await window.api.chooseOutputDir();
@@ -1156,6 +1486,9 @@ async function init() {
 
   scheduleFilenamePreview(true);
   startPreview({ silent: true });
+
+  // P2 崩溃恢复：上次若异常退出（断电、强杀进程），这里会把残留 .part 摆出来
+  await checkRecoveryParts();
 
   console.log('[renderer] ready, mime =', pickMimeType());
 }

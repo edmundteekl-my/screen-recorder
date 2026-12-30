@@ -51,6 +51,32 @@ contextBridge.exposeInMainWorld('api', {
   },
   confirmClose: () => ipcRenderer.send('app:close-confirmed'),
 
+  // 分段录制：主进程判定到点/到大小后通知，渲染进程停旧段、开新段
+  nextSegment: (payload) => ipcRenderer.invoke('recording:next-segment', payload || {}),
+  onSegmentReached: (cb) => {
+    const handler = (_e, payload) => cb(payload || {});
+    ipcRenderer.on('recording:segment-reached', handler);
+    return () => ipcRenderer.removeListener('recording:segment-reached', handler);
+  },
+
+  // 写盘持续 backpressure：降码率重开一段
+  onPressure: (cb) => {
+    const handler = (_e, payload) => cb(payload || {});
+    ipcRenderer.on('recording:pressure', handler);
+    return () => ipcRenderer.removeListener('recording:pressure', handler);
+  },
+
+  // 录制中磁盘剩余空间不足
+  onLowDisk: (cb) => {
+    const handler = (_e, payload) => cb(payload || {});
+    ipcRenderer.on('recording:low-disk', handler);
+    return () => ipcRenderer.removeListener('recording:low-disk', handler);
+  },
+
+  // 崩溃恢复：扫描 / 修复上次没正常收尾的 .part
+  listRecoveryParts: () => ipcRenderer.invoke('recovery:list'),
+  repairPart: (filePath) => ipcRenderer.invoke('recovery:repair', filePath),
+
   // 诊断日志（渲染进程 → 主进程）
   log: (message, level = 'info') => ipcRenderer.send('diag:log', { message: String(message), level })
 });

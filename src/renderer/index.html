@@ -136,6 +136,35 @@
           </span>
         </div>
 
+        <div class="field field-row">
+          <label for="segment-size">分段</label>
+          <select id="segment-size">
+            <option value="0">不按大小切</option>
+            <option value="512">512 MB</option>
+            <option value="1024">1 GB</option>
+            <option value="2048">2 GB</option>
+            <option value="4096">4 GB</option>
+          </select>
+          <select id="segment-minutes">
+            <option value="0">不按时长切</option>
+            <option value="15">15 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="60">60 分钟</option>
+            <option value="120">120 分钟</option>
+          </select>
+        </div>
+        <div class="field-note">
+          任一阈值先到就切新文件（_part2、_part3…），单段损坏不至于丢掉整场。
+        </div>
+
+        <div class="field field-row">
+          <label for="keep-original">转码后</label>
+          <select id="keep-original">
+            <option value="keep">保留 WebM 原件</option>
+            <option value="delete">删除 WebM 原件</option>
+          </select>
+        </div>
+
         <div class="checks">
           <label class="check">
             <input type="checkbox" id="opt-minimize">
@@ -145,6 +174,22 @@
             <input type="checkbox" id="opt-autoconvert">
             <span>停止后自动转 MP4</span>
           </label>
+          <label class="check">
+            <input type="checkbox" id="opt-adaptive">
+            <span>磁盘写不动时自动降码率</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- 崩溃恢复提示 -->
+      <section class="result warn" id="recovery-bar" hidden>
+        <div class="result-icon"></div>
+        <div class="result-body">
+          <div class="result-name">上次录制未正常收尾</div>
+          <div class="result-meta" id="recovery-text">—</div>
+        </div>
+        <div class="result-actions">
+          <button id="btn-repair" class="ghost sm">修复</button>
         </div>
       </section>
 

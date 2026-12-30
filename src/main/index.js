@@ -68,7 +68,16 @@ const DEFAULT_SETTINGS = {
   // 选中源后是否自动出实时画面预览（低端机可关，省一次抓屏）
   previewEnabled: true,
   // 空字符串表示按内置优先级自动选择；仅供自测覆盖，例如 'video/webm;codecs=vp9'
-  forceMime: ''
+  forceMime: '',
+
+  // ---- P2 文件与磁盘加固 ----
+  // 分段录制：任一阈值先到就切文件（0 = 关闭该维度）
+  segmentMinutes: 0,
+  segmentSizeMB: 0,
+  // 转码成功后的原件去向：keep（保留）| delete（删除 WebM 原件）
+  keepOriginalAfterConvert: 'keep',
+  // 写盘持续 backpressure 时自动降码率重开一段，而不是等到写失败
+  adaptiveBitrate: true
 };
 
 let mainWindow = null;
@@ -89,6 +98,35 @@ let bytesWritten = 0;
 let isRecording = false;
 /** 写盘过程中出现过的错误（磁盘满、文件被占、U 盘拔出…） */
 let writeError = null;
+
+// ---------------------------------------------------------------------------
+// 分段 / 崩溃恢复 / 空间监控状态
+// ---------------------------------------------------------------------------
+/** 未正常收尾的临时文件后缀：正常结束时才改名去掉它 */
+const PART_SUFFIX = '.part';
+
+/** 本次录制第一段的目标路径（不带 _partN），后续段由它派生 */
+let segmentBasePath = '';
+/** 当前段序号，从 1 开始 */
+let segmentIndex = 0;
+/** 已正常收尾的段 */
+let finishedSegments = [];
+/** 当前正在写的 .part 临时文件 */
+let currentPartPath = '';
+/** 当前段的起始时间与阈值快照（录制中途改设置不影响正在录的这一场） */
+let segmentStartedAt = 0;
+let segmentLimitBytes = 0;
+let segmentLimitMs = 0;
+/** 本次录制是否已经发过切段请求（防止每秒重复发） */
+let segmentRequested = false;
+/** 磁盘监控定时器 */
+let monitorTimer = null;
+let monitorTicks = 0;
+/** 低盘告警只提示一次，别每秒弹 */
+let lowDiskWarned = false;
+/** 写盘压力连击计数，用于判定「持续 backpressure」 */
+let pressureStreak = 0;
+let lastPressureAt = 0;
 /** 录制期间持有的 powerSaveBlocker id，防止中途睡眠导致采集中断 */
 let powerBlockerId = null;
 /** 关窗放行标记：录制中收到关闭请求时不立即退出，先让渲染进程把流收尾 */
@@ -114,6 +152,241 @@ function freeDiskSpace(dir) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// 写盘层：分段 / .part 标记 / 空间监控 / ffmpeg
+// ---------------------------------------------------------------------------
+function notifyRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+/** 本次录制的段阈值快照。自测可用 SR_SEGMENT_SECONDS 把时间阈值压到几秒。 */
+function resolveSegmentLimits(settings) {
+  const envSeconds = Number(process.env.SR_SEGMENT_SECONDS || 0);
+  const minutes = envSeconds > 0 ? envSeconds / 60 : Number(settings.segmentMinutes || 0);
+  const envMb = Number(process.env.SR_SEGMENT_MB || 0);
+  const mb = envMb > 0 ? envMb : Number(settings.segmentSizeMB || 0);
+  return {
+    ms: minutes > 0 ? Math.round(minutes * 60 * 1000) : 0,
+    bytes: mb > 0 ? Math.round(mb * 1024 * 1024) : 0
+  };
+}
+
+/** 第 n 段的目标路径：第 1 段沿用模板名，之后追加 _part{n} */
+function segmentPathFor(index) {
+  if (index <= 1) return segmentBasePath;
+  const ext = path.extname(segmentBasePath);
+  return `${segmentBasePath.slice(0, -ext.length)}_part${index}${ext}`;
+}
+
+/**
+ * 打开一段新的写流。
+ * 注意写的是 `<目标名>.part`：进程被强杀 / 断电 / 崩溃时磁盘上留下的是 .part，
+ * 下次启动一眼能认出「这是没录完的东西」；只有段正常收尾才改名成正式文件。
+ */
+function openSegmentStream(index) {
+  const filePath = segmentPathFor(index);
+  currentFilePath = filePath;
+  currentPartPath = filePath + PART_SUFFIX;
+  bytesWritten = 0;
+  segmentIndex = index;
+  segmentStartedAt = Date.now();
+  segmentRequested = false;
+  pressureStreak = 0;
+
+  const stream = fs.createWriteStream(currentPartPath);
+  stream.on('error', (err) => {
+    // 不能只写日志：磁盘满/目录被删时后续 chunk 全部写不进去，
+    // 若仍然返回 ok，用户会以为录到了完整文件。记下来，结束时如实上报。
+    writeError = err.message;
+    log('write stream error:', err.message);
+  });
+  writeStream = stream;
+  return filePath;
+}
+
+/** 收尾当前段：关流 → 等落盘 → .part 改名 → 登记到 finishedSegments */
+async function closeSegmentStream() {
+  const stream = writeStream;
+  writeStream = null;
+
+  if (stream) {
+    await new Promise((resolve) => {
+      try {
+        stream.end(resolve);
+      } catch {
+        resolve();
+      }
+    });
+    // 等文件系统落盘
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const filePath = currentFilePath;
+  const partPath = currentPartPath;
+  let size = 0;
+  let renamed = false;
+
+  if (filePath && partPath && fs.existsSync(partPath)) {
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      fs.renameSync(partPath, filePath);
+      renamed = true;
+      size = fs.statSync(filePath).size;
+    } catch (err) {
+      log('rename .part failed:', err.message);
+    }
+  } else if (filePath && fs.existsSync(filePath)) {
+    try {
+      size = fs.statSync(filePath).size;
+    } catch {
+      size = 0;
+    }
+  }
+
+  if (filePath) {
+    finishedSegments.push({ filePath, fileName: path.basename(filePath), size, renamed });
+  }
+  currentPartPath = '';
+  return { filePath, size };
+}
+
+/** 大小或时长先到就请求渲染进程重开一段（重开才能真正让每段独立可播） */
+function maybeRequestSegment() {
+  if (!isRecording || segmentRequested || !writeStream) return;
+  const overSize = segmentLimitBytes > 0 && bytesWritten >= segmentLimitBytes;
+  const overTime = segmentLimitMs > 0 && Date.now() - segmentStartedAt >= segmentLimitMs;
+  if (!overSize && !overTime) return;
+
+  segmentRequested = true;
+  log('segment threshold reached:', overSize ? 'size' : 'time', bytesWritten, 'bytes');
+  notifyRenderer('recording:segment-reached', {
+    reason: overSize ? 'size' : 'time',
+    bytesWritten,
+    segmentIndex
+  });
+}
+
+/** 录制期间的轻量监控：段时限 + 每 30 秒一次的磁盘水位检查 */
+function lowDiskCheckTicks() {
+  // 自测可用 SR_LOW_DISK_SECONDS 把 30 秒的检查间隔压短
+  const sec = Number(process.env.SR_LOW_DISK_SECONDS || 0);
+  if (sec > 0) return Math.max(1, Math.round(sec / 5));
+  return 6;
+}
+
+function minFreeBytes() {
+  // 自测可用 SR_LOW_DISK_MB 把水位抬高，逼出低磁盘链路
+  const mb = Number(process.env.SR_LOW_DISK_MB || 0);
+  return (mb > 0 ? mb : 500) * 1024 * 1024;
+}
+
+function startMonitor() {
+  stopMonitor();
+  monitorTicks = 0;
+  lowDiskWarned = false;
+  const checkTicks = lowDiskCheckTicks();
+  monitorTimer = setInterval(() => {
+    if (!isRecording) return;
+    maybeRequestSegment();
+    monitorTicks += 1;
+    if (monitorTicks % checkTicks !== 0 || lowDiskWarned) return; // 默认 5s × 6 = 30s
+    const dir = segmentBasePath ? path.dirname(segmentBasePath) : null;
+    if (!dir) return;
+    const free = freeDiskSpace(dir);
+    if (free === null) return;
+    if (free < minFreeBytes()) {
+      lowDiskWarned = true;
+      log('low disk space during recording:', free);
+      notifyRenderer('recording:low-disk', { free, dir });
+    }
+  }, 5000);
+}
+
+function stopMonitor() {
+  if (monitorTimer) {
+    clearInterval(monitorTimer);
+    monitorTimer = null;
+  }
+}
+
+/** 统一跑一次 ffmpeg，返回 { ok, code, stderr }；stderr 只留尾部，够定位问题 */
+function runFfmpeg(ffmpeg, args) {
+  return new Promise((resolve) => {
+    const proc = spawn(ffmpeg, args, { windowsHide: true });
+    let stderr = '';
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+      if (stderr.length > 16000) stderr = stderr.slice(-8000);
+    });
+    proc.on('error', (err) => resolve({ ok: false, code: -1, stderr: err.message }));
+    proc.on('close', (code) => resolve({ ok: code === 0, code, stderr }));
+  });
+}
+
+/** 转码/修复失败时把 ffmpeg stderr 尾部落到 userData/logs，便于事后查 */
+function appendConvertLog(title, detail) {
+  try {
+    const logDir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const line = `\n===== ${new Date().toISOString()} ${title} =====\n${detail}\n`;
+    fs.appendFileSync(path.join(logDir, 'convert-error.log'), line, 'utf8');
+  } catch (err) {
+    log('convert log append failed:', err.message);
+  }
+}
+
+/** 目标路径已存在时找一个不冲突的名字，绝不覆盖用户既有文件 */
+function uniquePath(target) {
+  if (!fs.existsSync(target)) return target;
+  const ext = path.extname(target);
+  const stem = target.slice(0, -ext.length);
+  let seq = 1;
+  let candidate = `${stem}_${seq}${ext}`;
+  while (fs.existsSync(candidate)) {
+    seq += 1;
+    candidate = `${stem}_${seq}${ext}`;
+  }
+  return candidate;
+}
+
+/** 扫描输出目录里残留的 .part —— 上次录制没正常收尾的证据 */
+function listPartFiles(dirs) {
+  const seen = new Set();
+  const out = [];
+  for (const dir of dirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const ent of entries) {
+      if (!ent.isFile() || !/\.part$/i.test(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      let st = null;
+      try {
+        st = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      if (!st || st.size <= 0) continue;
+      out.push({
+        filePath: full,
+        fileName: ent.name,
+        size: st.size,
+        mtime: st.mtimeMs
+      });
+    }
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
 
 function acquirePowerBlocker() {
   if (powerBlockerId !== null) return;
@@ -264,8 +537,10 @@ function extFromMime(mime) {
   return 'webm';
 }
 
-/** 在 PATH 与常见安装位置里找 ffmpeg */
+/** 在 PATH 与常见安装位置里找 ffmpeg；SR_FFMPEG_PATH 可强制指定（自测也用它模拟缺失） */
 function locateFfmpeg() {
+  const forced = process.env.SR_FFMPEG_PATH;
+  if (forced) return forced;
   const exts = process.platform === 'win32' ? ['.exe', ''] : [''];
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   const extra = [
@@ -469,6 +744,36 @@ async function runSelfTest() {
 
   log('snapshot#before:', await js('JSON.stringify(window.__sr.snapshot())'));
 
+  // 崩溃恢复验证（SR_SELFTEST_REPAIR=1）：列出残留 .part 并修好第一个
+  if (process.env.SR_SELFTEST_REPAIR === '1') {
+    const listed = await js(
+      'window.api.listRecoveryParts().then((r) => JSON.stringify(r)).catch((e) => "ERR:" + e.message)'
+    );
+    log('recovery list ->', listed);
+    let firstPath = '';
+    try {
+      firstPath = (JSON.parse(listed).parts || [])[0]?.filePath || '';
+    } catch {
+      firstPath = '';
+    }
+    if (firstPath) {
+      const repaired = await js(
+        `window.api.repairPart(${JSON.stringify(firstPath)}).then((r) => JSON.stringify(r)).catch((e) => "ERR:" + e.message)`
+      );
+      log('recovery repair ->', repaired);
+    } else {
+      log('recovery repair -> no .part found');
+    }
+    log('=== SELF TEST END (recovery only) ===');
+    return;
+  }
+
+  // 验证「原件保留策略 = delete」（主进程读磁盘设置，必须用落盘接口）
+  if (process.env.SR_SELFTEST_DELETE_ORIGINAL) {
+    await js('window.__sr.setPersistentSetting("keepOriginalAfterConvert", "delete")');
+    log('keepOriginalAfterConvert -> delete');
+  }
+
   // 跳过倒计时，避免等待
   await js('window.__sr.setSetting("countdown", 0)');
   log('countdown forced to 0');
@@ -517,7 +822,9 @@ async function runSelfTest() {
     return;
   }
 
-  await new Promise((r) => setTimeout(r, 4500));
+  // 默认录 4.5 秒；要验证分段时用 SR_SELFTEST_SECONDS 拉长
+  const recordMs = Number(process.env.SR_SELFTEST_SECONDS || 0) * 1000 || 4500;
+  await new Promise((r) => setTimeout(r, recordMs));
 
   log('snapshot#during:', await js('JSON.stringify(window.__sr.snapshot())'));
 
@@ -713,27 +1020,35 @@ ipcMain.handle('recording:begin', (_e, payload) => {
     seq += 1;
   }
 
+  // 会话状态归零
   writeError = null;
-  writeStream = fs.createWriteStream(filePath);
-  writeStream.on('error', (err) => {
-    // 不能只写日志：磁盘满/目录被删时后续 chunk 全部写不进去，
-    // 若仍然返回 ok，用户会以为录到了完整文件。记下来，结束时如实上报。
-    writeError = err.message;
-    log('write stream error:', err.message);
-  });
-
-  currentFilePath = filePath;
+  finishedSegments = [];
+  segmentBasePath = filePath;
   currentMimeType = mime;
-  bytesWritten = 0;
+  lowDiskWarned = false;
+
+  const limits = resolveSegmentLimits(settings);
+  segmentLimitBytes = limits.bytes;
+  segmentLimitMs = limits.ms;
+
+  const firstPath = openSegmentStream(1);
+
   isRecording = true;
   acquirePowerBlocker();
+  startMonitor();
 
-  log('recording started →', filePath);
+  log(
+    'recording started →',
+    firstPath,
+    `(segment: ${segmentLimitMs ? `${Math.round(segmentLimitMs / 1000)}s` : 'off'} / ${segmentLimitBytes ? `${(segmentLimitBytes / 1024 / 1024).toFixed(1)}MB` : 'off'})`
+  );
   return {
-    filePath,
-    fileName: path.basename(filePath),
+    filePath: firstPath,
+    fileName: path.basename(firstPath),
     outputDir: dir,
-    mimeType: mime
+    mimeType: mime,
+    segmentIndex,
+    segmentLimits: { ms: segmentLimitMs, bytes: segmentLimitBytes }
   };
 });
 
@@ -743,63 +1058,160 @@ ipcMain.on('recording:chunk', (_e, chunk) => {
   try {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytesWritten += buf.length;
-    // write() 返回 false 只代表内核缓冲已满，数据仍在内存队列里排着、不会丢；
-    // 但 4K60 这类高码率下队列涨得很快，留一条可见痕迹便于事后排查卡顿。
-    if (!writeStream.write(buf) && writeStream.writableLength > 64 * 1024 * 1024) {
-      log('write backpressure: queued', writeStream.writableLength, 'bytes');
+
+    if (!writeStream.write(buf)) {
+      // write() 返回 false 只代表内核缓冲已满，数据仍在内存队列里排着、不会丢；
+      // 但 4K60 这类高码率下队列涨得很快。连续多次排不下说明磁盘真的跟不上，
+      // 此时主动通知渲染进程降一档码率重开一段，别等到写失败才报错。
+      pressureStreak += 1;
+      const queued = writeStream.writableLength;
+      if (queued > 32 * 1024 * 1024) {
+        log('write backpressure: queued', queued, 'bytes');
+      }
+      // 只有「连续排不下」且「内存队列真的积起来了」才算磁盘跟不上：
+      // 单纯 write() 短暂返回 false 是内核缓冲的正常抖动，别为此降码率。
+      if (pressureStreak >= 3 && queued > 8 * 1024 * 1024 && Date.now() - lastPressureAt > 60000) {
+        lastPressureAt = Date.now();
+        log('sustained backpressure, request bitrate downgrade', queued, 'bytes queued');
+        notifyRenderer('recording:pressure', { queued, bytesWritten });
+      }
+    } else {
+      pressureStreak = 0;
     }
+
+    maybeRequestSegment();
   } catch (err) {
     writeError = err.message;
     log('chunk write failed:', err.message);
   }
 });
 
+// 切下一段：渲染进程收到 segment-reached 后会停掉当前 MediaRecorder 再调这里。
+// 只有重开 MediaRecorder 才能让每段从 0 开始计时、独立可播；单纯在主进程切文件
+// 会让后续段缺失 EBML 头，播不出来。
+ipcMain.handle('recording:next-segment', async (_e, payload) => {
+  if (!isRecording || !writeStream) {
+    return { ok: false, reason: 'no-active-session' };
+  }
+
+  const prevIndex = segmentIndex;
+  const prevWriteError = writeError;
+  await closeSegmentStream();
+
+  if (prevWriteError) {
+    // 上一段写坏了，如实带出去；新段照常开，别把整场录制一起废掉
+    log('segment write error carried over:', prevWriteError);
+  }
+
+  const nextPath = openSegmentStream(prevIndex + 1);
+  log('segment rotated →', nextPath, payload ? `(${payload.reason || ''})` : '');
+
+  return {
+    ok: true,
+    filePath: nextPath,
+    fileName: path.basename(nextPath),
+    segmentIndex,
+    finished: finishedSegments.length,
+    previousWriteError: prevWriteError || null
+  };
+});
+
 // 结束录制
 ipcMain.handle('recording:end', async () => {
   isRecording = false;
   releasePowerBlocker();
+  stopMonitor();
 
   if (!writeStream) {
-    return { ok: false, reason: 'no-active-session' };
+    return { ok: false, reason: 'no-active-session', segments: [] };
   }
 
-  const stream = writeStream;
-  writeStream = null;
+  const sessionWriteError = writeError;
+  await closeSegmentStream();
 
-  await new Promise((resolve) => {
-    try {
-      stream.end(resolve);
-    } catch {
-      resolve();
-    }
-  });
-
-  // 等文件系统落盘
-  await new Promise((r) => setTimeout(r, 250));
-
-  const filePath = currentFilePath;
   const mimeType = currentMimeType;
-  currentFilePath = null;
   currentMimeType = null;
 
+  const segments = finishedSegments.slice();
+  finishedSegments = [];
+  const totalSize = segments.reduce((sum, s) => sum + (s.size || 0), 0);
+  const first = segments[0] || null;
+
+  log('recording stopped →', segments.length, 'segment(s),', totalSize, 'bytes');
+  for (const seg of segments) log('  segment:', seg.fileName, seg.size, 'bytes');
+
+  return {
+    ok: !sessionWriteError,
+    reason: sessionWriteError ? `disk-write-failed: ${sessionWriteError}` : undefined,
+    filePath: first ? first.filePath : null,
+    fileName: first ? first.fileName : null,
+    size: first ? first.size : 0,
+    segments,
+    segmentCount: segments.length,
+    totalSize,
+    bytesWritten,
+    mimeType
+  };
+});
+
+// 崩溃恢复：列出残留 .part
+ipcMain.handle('recovery:list', () => {
+  const settings = loadSettings();
+  const parts = listPartFiles([settings.outputDir, DEFAULT_OUTPUT_DIR]);
+  if (parts.length) log('crash parts found:', parts.length);
+  return { ok: true, parts };
+});
+
+// 崩溃恢复：把 .part 改名成正式文件，并尽量用 ffmpeg 重封装补回索引
+ipcMain.handle('recovery:repair', async (_e, filePath) => {
+  if (typeof filePath !== 'string' || !/\.part$/i.test(filePath)) {
+    return { ok: false, reason: 'not-part' };
+  }
+  if (!fs.existsSync(filePath)) return { ok: false, reason: 'missing' };
+
+  const target = uniquePath(filePath.replace(/\.part$/i, ''));
+  try {
+    fs.renameSync(filePath, target);
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+
   let size = 0;
-  if (filePath && fs.existsSync(filePath)) {
-    try {
-      size = fs.statSync(filePath).size;
-    } catch {
-      size = 0;
+  try {
+    size = fs.statSync(target).size;
+  } catch {
+    size = 0;
+  }
+
+  // 硬断电留下的 WebM 常常缺 Cues/Duration，重封装一次能补回可 seek 的索引。
+  // 重封装只搬流不重编码，几秒内完成；失败就保留改名后的文件本身，不删任何东西。
+  let fixedPath = null;
+  const ffmpeg = locateFfmpeg();
+  if (ffmpeg && /\.(webm|mkv)$/i.test(target)) {
+    const outPath = target.replace(/\.(webm|mkv)$/i, '') + '.fixed.mkv';
+    const res = await runFfmpeg(ffmpeg, [
+      '-y',
+      '-err_detect', 'ignore_err',
+      '-i', target,
+      '-c', 'copy',
+      outPath
+    ]);
+    if (res.ok && fs.existsSync(outPath)) {
+      fixedPath = outPath;
+      log('repair remux ok →', outPath);
+    } else {
+      log('repair remux failed:', res.stderr);
+      appendConvertLog(`repair ${path.basename(target)}`, res.stderr);
     }
   }
 
-  log('recording stopped →', filePath, size, 'bytes');
+  log('crash part repaired →', target);
   return {
-    ok: !writeError,
-    reason: writeError ? `disk-write-failed: ${writeError}` : undefined,
-    filePath,
-    fileName: filePath ? path.basename(filePath) : null,
+    ok: true,
+    filePath: target,
+    fileName: path.basename(target),
     size,
-    bytesWritten,
-    mimeType
+    fixedPath
   };
 });
 
@@ -817,8 +1229,9 @@ ipcMain.handle('recording:convert', async (_e, filePath) => {
     return { ok: false, reason: 'ffmpeg-not-found' };
   }
 
-  const outPath = filePath.replace(/\.(webm|mkv)$/i, '') + '.mp4';
-  const targetFps = String(loadSettings().fps || 30);
+  const settings = loadSettings();
+  const outPath = uniquePath(filePath.replace(/\.(webm|mkv)$/i, '') + '.mp4');
+  const targetFps = String(settings.fps || 30);
 
   const args = [
     '-y',
@@ -837,29 +1250,50 @@ ipcMain.handle('recording:convert', async (_e, filePath) => {
     outPath
   ];
 
-  return await new Promise((resolve) => {
-    const proc = spawn(ffmpeg, args, { windowsHide: true });
-    let stderr = '';
-    proc.stderr.on('data', (d) => {
-      stderr += d.toString();
-      if (stderr.length > 8000) stderr = stderr.slice(-4000);
-    });
-    proc.on('error', (err) => resolve({ ok: false, reason: err.message }));
-    proc.on('close', (code) => {
-      if (code === 0 && fs.existsSync(outPath)) {
-        let size = 0;
-        try {
-          size = fs.statSync(outPath).size;
-        } catch {
-          size = 0;
-        }
-        log('converted →', outPath, size, 'bytes');
-        resolve({ ok: true, filePath: outPath, fileName: path.basename(outPath), size });
-      } else {
-        resolve({ ok: false, reason: `ffmpeg exit ${code}`, stderr: stderr.slice(-1200) });
-      }
-    });
-  });
+  const res = await runFfmpeg(ffmpeg, args);
+
+  if (!res.ok || !fs.existsSync(outPath)) {
+    // 失败时：原 WebM 一律保留（不清任何东西），stderr 尾部落日志便于排查/重试
+    const detail = `source: ${filePath}\nexit: ${res.code}\n${res.stderr}`;
+    appendConvertLog(`convert ${path.basename(filePath)}`, detail);
+    log('convert failed:', res.code);
+    return {
+      ok: false,
+      reason: `ffmpeg exit ${res.code}`,
+      stderr: res.stderr.slice(-1200),
+      detail: 'ffmpeg 错误已记录到 userData/logs/convert-error.log'
+    };
+  }
+
+  let size = 0;
+  try {
+    size = fs.statSync(outPath).size;
+  } catch {
+    size = 0;
+  }
+  log('converted →', outPath, size, 'bytes');
+
+  // 原件去向按设置处理：默认保留。只有用户主动选了「转码成功后删除 WebM」才删，
+  // 且仅在转码成功、产物确认存在之后。
+  let originalRemoved = false;
+  if (settings.keepOriginalAfterConvert === 'delete') {
+    try {
+      fs.unlinkSync(filePath);
+      originalRemoved = true;
+      log('original removed per settings →', filePath);
+    } catch (err) {
+      log('remove original failed:', err.message);
+    }
+  }
+
+  return {
+    ok: true,
+    filePath: outPath,
+    fileName: path.basename(outPath),
+    size,
+    sourcePath: filePath,
+    originalRemoved
+  };
 });
 
 // 打开输出目录 / 定位文件
@@ -919,10 +1353,6 @@ ipcMain.handle('window:restore', () => {
 });
 
 // 枚举麦克风（渲染进程无权直接 listDevices 前需要一次授权）
-ipcMain.handle('mic:list', async () => {
-  return { note: 'enumerateDevices 在渲染进程执行' };
-});
-
 // 系统提示：录制完成
 ipcMain.handle('notify:done', (_e, payload) => {
   const p = payload || {};

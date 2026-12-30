@@ -461,6 +461,16 @@ button:disabled { opacity: 0.38; cursor: not-allowed; }
 
 .result[hidden] { display: none; }
 
+/* 崩溃恢复提示：不用主色，避免和"录制成功"混为一谈 */
+.result.warn {
+  border-color: rgba(255, 176, 32, 0.42);
+  background: rgba(255, 176, 32, 0.08);
+}
+.result.warn .result-icon {
+  background: var(--warn, #ffb020);
+  box-shadow: 0 0 8px rgba(255, 176, 32, 0.8);
+}
+
 .result-icon {
   width: 8px; height: 8px;
   flex: 0 0 auto;

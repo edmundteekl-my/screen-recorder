@@ -1,3 +1,14 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 5ba25ecb08c7cc705ebb8a749ffaf277_5e632a67041911f2b7a2525400f8a581
+    ReservedCode1: dPxbNFVXkWZ56xW9vJjmK4tWfca/sLtnzXJwnAe3ZejyBFFC2La5hBzFst8Zoy7BO3rFBeIjSQXUFN1Okwa6+XZt/o5sdxSpcTqDshl7TGyIER+ABlxCJW9ymfI8PUxijbCewrvKWfL3KtiBiQU3jhCeBqcqHknBA/kkXUDMHEhdWCImtCr4uyMnBJA=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 5ba25ecb08c7cc705ebb8a749ffaf277_5e632a67041911f2b7a2525400f8a581
+    ReservedCode2: dPxbNFVXkWZ56xW9vJjmK4tWfca/sLtnzXJwnAe3ZejyBFFC2La5hBzFst8Zoy7BO3rFBeIjSQXUFN1Okwa6+XZt/o5sdxSpcTqDshl7TGyIER+ABlxCJW9ymfI8PUxijbCewrvKWfL3KtiBiQU3jhCeBqcqHknBA/kkXUDMHEhdWCImtCr4uyMnBJA=
+---
+
 # 路线图
 
 按「录制正确性 → 文件与磁盘 → 体验 → 仓库与发布」四条线组织。
@@ -56,19 +67,33 @@
 - [ ] **多显示器单独选择**：当前「Entire screen」是合成桌面；需要能选定某一台显示器并
       跟随其分辨率。验收：双屏下选中副屏，成片只有副屏画面。
 
-## P2 文件与磁盘加固
+## P2 文件与磁盘加固（已落地 0.4.0）
 
-- [ ] **分段录制**：按大小（如 2 GB）或时长（如 60 分钟）自动切文件，单个文件损坏不至于
-      丢掉整场录制。命名规则在模板后追加 `_part{n}`。
-- [ ] **崩溃恢复**：录制开始时写 `<file>.webm.part` 标记，正常结束才改名为正式文件；
-      下次启动扫描残留 `.part`，提示「上次录制异常中断，是否尝试修复」。
-- [ ] **写入压力自适应**：`writeStream` 出现持续 backpressure 时自动下调码率并提示，
-      而不是等到写失败才报告。
-- [ ] **转码失败可重试**：转码失败保留原 WebM 并在结果栏提供「重试转码」按钮，
-      记录 ffmpeg stderr 尾部到日志。
-- [ ] **原件保留策略**：可选择「转码成功后删除 WebM / 保留 / 保留 N 天」。
-- [ ] **磁盘剩余空间实时监控**：录制中每 30 秒检查一次，低于 500 MB 主动提示并优雅停止，
-      而不是等写失败。
+- [x] **分段录制**：按大小或时长自动切文件，任一阈值先到就切，单个文件损坏不至于丢掉整场录制。
+      第 1 段沿用模板名，后续追加 `_part{n}`。
+      验收：`selftest.ps1 -SegmentSeconds 4 -RecordSeconds 12` → 4 段各自 `ffprobe` 可解析；
+      `selftest.ps1 -SegmentMB 0.15 -RecordSeconds 12` → 按大小连切 7 段，7 个 MP4 全部转码成功。
+- [x] **崩溃恢复**：录制开始时写 `<file>.webm.part`，正常结束才改名；启动时扫描残留 `.part`，
+      顶部恢复提示栏给出「尝试修复」，修复 = 改名回正式文件 + `ffmpeg -c copy` 重封装补回索引。
+      验收：录到一半强杀进程 → 重启日志 `crash parts found: 1` → 修复产出
+      `crash_144945.fixed.mkv`（vp9 1920×1080，7.42s 可播放）。
+- [x] **写入压力自适应**：`writeStream` 连续 3 个 chunk 排队且积压 > 8 MB、距上次提示超过 60 秒
+      才判定为真实压力（避免瞬时抖动误判），随后自动把码率减半并切段重开。
+      验收：`onPressure` → `rotateSegment('pressure')`，日志 `segment #2 opened @ 6Mbps (reason=pressure)`。
+- [x] **转码失败可重试**：转码失败保留原 WebM，结果栏给出失败段并提供「重试转码」，
+      ffmpeg stderr 尾部写入 `userData/logs/convert-error.log`。
+      验收：`selftest.ps1 -BadFfmpeg` → 日志 `convert failed: -1`、原 WebM 完整保留、
+      日志文件记录 `spawn C:\__no_such_dir__\ffmpeg.exe ENOENT`。
+- [x] **原件保留策略**：`keep`（默认保留）| `delete`（转码成功后删除 WebM）。
+      只在转码成功且产物确认存在后才删。
+      验收：`selftest.ps1 -DeleteOriginal` → 目录只剩 `delorig2_150034.mp4`。
+- [x] **磁盘剩余空间实时监控**：录制中每 5 秒一次轻量检查、每 30 秒一次 `statfsSync`，
+      低于 500 MB 主动提示并优雅停止。自测可用 `SR_LOW_DISK_MB` / `SR_LOW_DISK_SECONDS` 抬高水位。
+      验收：`selftest.ps1 -LowDiskMB 999999999` → 日志 `low disk space during recording`，
+      渲染进程弹提示并自动停止，成片正常落盘并转码。
+
+> 重启后如需复核实测：`npm run selftest` 支持 `-SegmentSeconds / -SegmentMB / -RecordSeconds /
+> -Repair / -LowDiskMB / -BadFfmpeg / -DeleteOriginal`。
 
 ## P3 体验
 
@@ -83,8 +108,8 @@
 
 ## P4 仓库与发布
 
-- [ ] **关联远端并首次推送**：`git remote add origin https://github.com/edmundteekl-my/screen-recorder.git`
-      → `git push -u origin main`。
+- [x] **关联远端并首次推送**：远端 `https://github.com/edmundteekl-my/screen-recorder.git`，
+      分支 `main`，0.4.0 一并推送。
 - [ ] **打 tag + Release**：`v0.3.0` 附 `ScreenRecorder-0.3.0-win-x64.zip` 与 `SHA256SUMS.txt`，
       正文引用 CHANGELOG 对应段落。
 - [ ] **打包体积优化**：Electron 运行时占大头，评估 `electron-builder` 的 asar + 裁剪
@@ -102,3 +127,4 @@
 - 窗口级采集依赖 WGC，远程桌面会话与受保护窗口下会失败，UI 已给出改选整屏的提示。
 - 安全桌面（锁屏、登录界面、UAC 提权弹窗）采集不到，这是采集层边界，不通过代码绕过。
 - 不支持 macOS / Linux：WASAPI loopback 与 DXGI 都是 Windows 专有路径。
+*（内容由AI生成，仅供参考）*
