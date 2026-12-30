@@ -1,0 +1,41 @@
+{
+  "name": "screen-recorder",
+  "productName": "Screen Recorder",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Portable Windows screen recorder: full screen / single window capture, system audio loopback + mic mixing, live preview, filename templates, auto MP4 conversion.",
+  "main": "src/main/index.js",
+  "author": "Edmund Tee",
+  "license": "MIT",
+  "keywords": [
+    "screen-recorder",
+    "electron",
+    "windows",
+    "screen-capture",
+    "desktop-capture",
+    "wasapi-loopback",
+    "ffmpeg",
+    "mp4"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/screen-recorder.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OWNER/screen-recorder/issues"
+  },
+  "homepage": "https://github.com/OWNER/screen-recorder#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "pack": "powershell -ExecutionPolicy Bypass -File ./pack.ps1",
+    "selftest": "powershell -ExecutionPolicy Bypass -File ./test/selftest.ps1",
+    "check": "node --check src/main/index.js && node --check src/main/preload.js && node --check src/renderer/app.js"
+  },
+  "devDependencies": {
+    "electron": "^32.2.0"
+  }
+}

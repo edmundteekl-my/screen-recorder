@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 常见问题
+    url: https://github.com/OWNER/REPO/blob/main/docs/FAQ.md
+    about: 黑屏、窗口采集失败、ffmpeg 缺失等高频问题先看这里
+  - name: 安全问题（请勿公开）
+    url: https://github.com/OWNER/REPO/security/advisories/new
+    about: 发现安全漏洞请走私密渠道，不要开公开 issue
