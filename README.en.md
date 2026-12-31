@@ -18,6 +18,10 @@ AIGC:
 [![Electron](https://img.shields.io/badge/Electron-32-47848F?logo=electron)](https://www.electronjs.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
+![Demo](docs/demo.gif)
+
+> The GIF is ~1.2 MB; a sharper clip is available at [docs/demo.mp4](docs/demo.mp4) (0.23 MB).
+
 ![UI](docs/screenshot.png)
 
 *[中文说明见 README.md](README.md)*
@@ -66,7 +70,9 @@ Capture happens at the **interactive desktop of the logged-in user**. The bounda
 
 ## Quick start
 
-**Option 1 — download and run.** Grab `ScreenRecorder-<version>-win-x64.zip` from [Releases](../../releases), unzip, double-click `ScreenRecorder.exe`. Output lands in `output\` next to the exe.
+**Option 1 — download and run.** Grab `ScreenRecorder-0.5.0-win-x64.zip` (98.2 MB) from [v0.5.0 Release](../../releases/tag/v0.5.0), unzip, double-click `ScreenRecorder.exe`. Output lands in `output\` next to the exe.
+
+A `SHA256SUMS.txt` sits next to the zip — verify with `Get-FileHash .\ScreenRecorder-0.5.0-win-x64.zip -Algorithm SHA256`.
 
 > The binary is not code-signed, so SmartScreen may warn about an unknown publisher. Choose "More info" → "Run anyway".
 

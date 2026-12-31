@@ -10,6 +10,9 @@ output/
 *.mkv
 *.mov
 *.png.tmp
+# 例外：README 用的演示素材需要入库
+!docs/demo.gif
+!docs/demo.mp4
 
 # 日志
 *.log

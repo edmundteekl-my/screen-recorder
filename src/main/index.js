@@ -12,8 +12,10 @@
 
 const {
   app, BrowserWindow, ipcMain, desktopCapturer, screen,
-  session, shell, dialog, globalShortcut, powerSaveBlocker
+  session, shell, dialog, globalShortcut, powerSaveBlocker,
+  Tray, Menu, nativeImage, clipboard
 } = require('electron');
+const overlay = require('./overlay');
 const path = require('path');
 const fs = require('fs');
 const { spawn, spawnSync } = require('child_process');
@@ -77,10 +79,24 @@ const DEFAULT_SETTINGS = {
   // 转码成功后的原件去向：keep（保留）| delete（删除 WebM 原件）
   keepOriginalAfterConvert: 'keep',
   // 写盘持续 backpressure 时自动降码率重开一段，而不是等到写失败
-  adaptiveBitrate: true
+  adaptiveBitrate: true,
+
+  // ---- P3 体验 ----
+  // 界面语言：'' = 跟随系统，可选 'zh' / 'en'
+  language: '',
+  // 全局开始 / 停止快捷键（Electron accelerator）
+  hotkey: 'CommandOrControl+Shift+F9'
 };
 
 let mainWindow = null;
+
+// ---- P3 状态 ----
+let tray = null;
+let trayTimer = null;
+let recordingStartedAt = 0;
+let registerShortcutAccel = '';
+// 当前界面语言，托盘文案跟随它
+let uiLang = 'zh';
 
 /** 诊断日志落盘路径（可选），设置环境变量 SR_LOG 即可启用 */
 const DEBUG_LOG_FILE = process.env.SR_LOG || '';
@@ -321,6 +337,78 @@ function runFfmpeg(ffmpeg, args) {
       stderr += d.toString();
       if (stderr.length > 16000) stderr = stderr.slice(-8000);
     });
+    proc.on('error', (err) => resolve({ ok: false, code: -1, stderr: err.message }));
+    proc.on('close', (code) => resolve({ ok: code === 0, code, stderr }));
+  });
+}
+
+/**
+ * 带进度的 ffmpeg 执行：args 里需带 -progress pipe:1，stdout 会周期性吐出
+ * key=value 行；用 out_time_us / Duration 估算百分比推给渲染进程画进度条。
+ */
+function runFfmpegWithProgress(ffmpeg, args, fallbackDurationUs = 0) {
+  return new Promise((resolve) => {
+    const proc = spawn(ffmpeg, args, { windowsHide: true });
+    let stderr = '';
+    // MediaRecorder 产出的 WebM 通常没有 Duration 元数据（ffmpeg 显示 Duration: N/A），
+    // 只靠 stderr 解析会让进度条永远停在 0%，所以允许调用方把录制时长当兜底。
+    let durationUs = Number(fallbackDurationUs) || 0;
+    let lastSent = -1;
+    let pending = '';
+
+    const emit = (percent, isEnd = false) => {
+      // 非收官阶段封顶 99，避免估算时长偏短时进度条先冲到 100 再等
+      const ceiling = isEnd ? 100 : 99;
+      const clamped = Math.max(0, Math.min(ceiling, percent));
+      const floored = Math.floor(clamped);
+      if (floored === lastSent) return;
+      lastSent = floored;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('convert:progress', {
+          percent: Math.round(clamped * 10) / 10,
+          durationUs,
+          stage: 'convert'
+        });
+      }
+    };
+
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+      if (stderr.length > 16000) stderr = stderr.slice(-8000);
+      if (!durationUs) {
+        const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+)\.(\d+)/);
+        if (m) {
+          durationUs =
+            (Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])) * 1e6 +
+            Math.round(Number(`0.${m[4]}`) * 1e6);
+        }
+      }
+    });
+
+    proc.stdout.on('data', (d) => {
+      pending += d.toString();
+      let idx = pending.indexOf('\n');
+      while (idx >= 0) {
+        const line = pending.slice(0, idx).trim();
+        pending = pending.slice(idx + 1);
+        const eq = line.indexOf('=');
+        if (eq > 0) {
+          const key = line.slice(0, eq);
+          const value = line.slice(eq + 1);
+          if (key === 'out_time_us' || key === 'out_time_ms') {
+            // 注意：历史版本里 out_time_ms 实际就是微秒，两者按同一量级处理
+            const us = Number(value);
+            if (Number.isFinite(us) && us >= 0 && durationUs > 0) {
+              emit((us / durationUs) * 100);
+            }
+          } else if (key === 'progress' && value === 'end') {
+            emit(100, true);
+          }
+        }
+        idx = pending.indexOf('\n');
+      }
+    });
+
     proc.on('error', (err) => resolve({ ok: false, code: -1, stderr: err.message }));
     proc.on('close', (code) => resolve({ ok: code === 0, code, stderr }));
   });
@@ -1037,6 +1125,11 @@ ipcMain.handle('recording:begin', (_e, payload) => {
   acquirePowerBlocker();
   startMonitor();
 
+  // P3：全屏透明覆盖层（鼠标高亮 / 点击波纹 / 悬浮计时）+ 托盘计时
+  recordingStartedAt = Date.now();
+  overlay.start();
+  refreshTrayTooltip();
+
   log(
     'recording started →',
     firstPath,
@@ -1121,6 +1214,10 @@ ipcMain.handle('recording:end', async () => {
   isRecording = false;
   releasePowerBlocker();
   stopMonitor();
+
+  recordingStartedAt = 0;
+  overlay.stop();
+  refreshTrayTooltip();
 
   if (!writeStream) {
     return { ok: false, reason: 'no-active-session', segments: [] };
@@ -1216,7 +1313,11 @@ ipcMain.handle('recovery:repair', async (_e, filePath) => {
 });
 
 // ffmpeg 转 MP4
-ipcMain.handle('recording:convert', async (_e, filePath) => {
+ipcMain.handle('recording:convert', async (_e, input) => {
+  // 兼容两种入参：老版本直接传路径字符串；新版本传 { filePath, durationUs }
+  const filePath = typeof input === 'string' ? input : (input && input.filePath);
+  const fallbackDurationUs =
+    (input && typeof input === 'object' && Number(input.durationUs)) || 0;
   if (!filePath || !fs.existsSync(filePath)) {
     return { ok: false, reason: 'source-missing' };
   }
@@ -1247,10 +1348,12 @@ ipcMain.handle('recording:convert', async (_e, filePath) => {
     '-c:a', 'aac',
     '-b:a', '192k',
     '-movflags', '+faststart',
+    '-progress', 'pipe:1',
+    '-nostats',
     outPath
   ];
 
-  const res = await runFfmpeg(ffmpeg, args);
+  const res = await runFfmpegWithProgress(ffmpeg, args, fallbackDurationUs);
 
   if (!res.ok || !fs.existsSync(outPath)) {
     // 失败时：原 WebM 一律保留（不清任何东西），stderr 尾部落日志便于排查/重试
@@ -1323,12 +1426,22 @@ ipcMain.handle('output:choose', async () => {
 });
 
 // 设置读写
+ipcMain.handle('app:version', () => app.getVersion());
+
 ipcMain.handle('settings:get', () => {
   const s = loadSettings();
   return { ...s, defaultOutputDir: DEFAULT_OUTPUT_DIR, ffmpeg: locateFfmpeg() };
 });
 
-ipcMain.handle('settings:set', (_e, patch) => persistSettings(patch || {}));
+ipcMain.handle('settings:set', (_e, patch) => {
+  const merged = persistSettings(patch || {});
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'language')) {
+    uiLang = resolveUiLang(merged.language);
+    updateTrayMenu();
+    refreshTrayTooltip();
+  }
+  return merged;
+});
 
 // 渲染进程已完成收尾，放行关闭
 ipcMain.on('app:close-confirmed', () => {
@@ -1365,18 +1478,140 @@ ipcMain.handle('notify:done', (_e, payload) => {
 });
 
 // ---------------------------------------------------------------------------
-// 全局快捷键
+// 托盘（P3）：录制中在通知区显示进度，窗口最小化后也有入口
 // ---------------------------------------------------------------------------
-function registerShortcuts() {
-  // Ctrl+Shift+F9 → 开始 / 停止。窗口最小化时同样响应。
-  const ok = globalShortcut.register('CommandOrControl+Shift+F9', () => {
+function trayIcon() {
+  const iconPath = path.join(PROJECT_ROOT, 'assets', 'tray.png');
+  if (fs.existsSync(iconPath)) {
+    return nativeImage.createFromPath(iconPath);
+  }
+  // 没有图标资源时用内置 16x16 圆点（BGRA）兜底，保证托盘一定有可见图标
+  const size = 16;
+  const buf = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const i = (y * size + x) * 4;
+      const inDot = (x - 8) ** 2 + (y - 8) ** 2 <= 30;
+      buf[i] = inDot ? 0xc0 : 0;      // B
+      buf[i + 1] = inDot ? 0xe6 : 0;  // G
+      buf[i + 2] = inDot ? 0x2e : 0;  // R
+      buf[i + 3] = inDot ? 255 : 0;   // A
+    }
+  }
+  return nativeImage.createFromBuffer(buf, { width: size, height: size });
+}
+
+function createTray() {
+  if (tray) return tray;
+  tray = new Tray(trayIcon());
+  tray.setToolTip('Screen Recorder');
+  tray.on('click', () => bringToFront());
+  updateTrayMenu();
+  refreshTrayTooltip();
+  if (!trayTimer) trayTimer = setInterval(refreshTrayTooltip, 1000);
+  return tray;
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const en = uiLang === 'en';
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: en ? 'Show window' : '显示主窗口', click: () => bringToFront() },
+    { type: 'separator' },
+    { label: en ? 'Quit' : '退出', click: () => { allowClose = true; app.quit(); } }
+  ]));
+}
+
+function refreshTrayTooltip() {
+  if (!tray) return;
+  const en = uiLang === 'en';
+  if (isRecording && recordingStartedAt) {
+    const sec = Math.max(0, Math.floor((Date.now() - recordingStartedAt) / 1000));
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    tray.setToolTip(en
+      ? `Screen Recorder — recording ${mm}:${ss}`
+      : `Screen Recorder — 录制中 ${mm}:${ss}`);
+  } else {
+    tray.setToolTip(en ? 'Screen Recorder — idle' : 'Screen Recorder — 空闲');
+  }
+}
+
+/** 界面语言：设置里留空表示跟随系统 */
+function resolveUiLang(pref) {
+  if (pref === 'zh' || pref === 'en') return pref;
+  return String(app.getLocale() || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
+// ---------------------------------------------------------------------------
+// 一键分享（P3）：复制路径 / 复制文件本体到剪贴板
+// ---------------------------------------------------------------------------
+ipcMain.handle('share:copy-text', (_e, text) => {
+  try {
+    clipboard.writeText(String(text || ''));
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+});
+
+ipcMain.handle('share:copy-file', (_e, filePath) => {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, reason: 'file-missing' };
+  }
+  try {
+    // Electron 没有"文件列表"级剪贴板 API，走 Windows 的 CF_HDROP：
+    // 复制后可直接在资源管理器 / 聊天窗口里粘贴。
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$c = New-Object System.Collections.Specialized.StringCollection',
+      `$c.Add(${JSON.stringify(filePath)}) | Out-Null`,
+      '[System.Windows.Forms.Clipboard]::SetFileDropList($c)'
+    ].join('; ');
+    const res = spawnSync('powershell', ['-NoProfile', '-STA', '-Command', script], {
+      windowsHide: true,
+      encoding: 'utf8'
+    });
+    if (res.status !== 0) {
+      return { ok: false, reason: String(res.stderr || '').trim().slice(0, 300) || 'clipboard-failed' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err.message };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 全局快捷键（P3：可自定义）
+// ---------------------------------------------------------------------------
+function registerShortcuts(accelerator) {
+  const settings = loadSettings();
+  const accel = accelerator || settings.hotkey || 'CommandOrControl+Shift+F9';
+  globalShortcut.unregisterAll();
+  const ok = globalShortcut.register(accel, () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       restoreWindow();
       mainWindow.webContents.send('hotkey:toggle');
     }
   });
-  log('hotkey Ctrl+Shift+F9 registered:', ok);
+  registerShortcutAccel = ok ? accel : '';
+  log('hotkey', accel, 'registered:', ok);
+  return ok;
 }
+
+ipcMain.handle('hotkey:set', (_e, accelerator) => {
+  if (!accelerator || typeof accelerator !== 'string') {
+    return { ok: false, reason: 'invalid' };
+  }
+  const previous = registerShortcutAccel || loadSettings().hotkey;
+  if (registerShortcuts(accelerator)) {
+    persistSettings({ hotkey: accelerator });
+    return { ok: true, hotkey: accelerator };
+  }
+  // 注册失败（被别的程序占用 / 组合键非法）时回滚到原快捷键，不让用户失手后再也按不出
+  registerShortcuts(previous);
+  return { ok: false, reason: 'register-failed', hotkey: registerShortcutAccel || previous };
+});
 
 // ---------------------------------------------------------------------------
 // 生命周期
@@ -1394,7 +1629,9 @@ if (!hasSingleInstanceLock) {
 
   app.whenReady().then(() => {
     installDisplayMediaHandler();
+    uiLang = resolveUiLang(loadSettings().language);
     createWindow();
+    createTray();
     registerShortcuts();
 
     app.on('activate', () => {
@@ -1416,4 +1653,13 @@ app.on('window-all-closed', () => {
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  overlay.destroy();
+  if (trayTimer) {
+    clearInterval(trayTimer);
+    trayTimer = null;
+  }
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
 });

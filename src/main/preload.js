@@ -16,7 +16,8 @@ contextBridge.exposeInMainWorld('api', {
   beginRecording: (payload) => ipcRenderer.invoke('recording:begin', payload),
   pushChunk: (typedArray) => ipcRenderer.send('recording:chunk', typedArray),
   endRecording: () => ipcRenderer.invoke('recording:end'),
-  convertToMp4: (filePath) => ipcRenderer.invoke('recording:convert', filePath),
+  convertToMp4: (filePath, durationUs) =>
+    ipcRenderer.invoke('recording:convert', { filePath, durationUs: Number(durationUs) || 0 }),
 
   // 文件名模板
   previewFilename: (payload) => ipcRenderer.invoke('filename:preview', payload),
@@ -27,6 +28,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // 设置
   getSettings: () => ipcRenderer.invoke('settings:get'),
+  getVersion: () => ipcRenderer.invoke('app:version'),
   saveSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
 
   // 窗口
@@ -76,6 +78,20 @@ contextBridge.exposeInMainWorld('api', {
   // 崩溃恢复：扫描 / 修复上次没正常收尾的 .part
   listRecoveryParts: () => ipcRenderer.invoke('recovery:list'),
   repairPart: (filePath) => ipcRenderer.invoke('recovery:repair', filePath),
+
+  // P3：转码进度（主进程解析 ffmpeg -progress 后推送，percent 为 0-100）
+  onConvertProgress: (cb) => {
+    const handler = (_e, payload) => cb(payload || {});
+    ipcRenderer.on('convert:progress', handler);
+    return () => ipcRenderer.removeListener('convert:progress', handler);
+  },
+
+  // P3：一键分享
+  copyText: (text) => ipcRenderer.invoke('share:copy-text', String(text || '')),
+  copyFileToClipboard: (filePath) => ipcRenderer.invoke('share:copy-file', filePath),
+
+  // P3：全局快捷键自定义
+  setHotkey: (accelerator) => ipcRenderer.invoke('hotkey:set', accelerator),
 
   // 诊断日志（渲染进程 → 主进程）
   log: (message, level = 'info') => ipcRenderer.send('diag:log', { message: String(message), level })

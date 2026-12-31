@@ -65,6 +65,7 @@ const el = {
   btnRefresh: $('btn-refresh'),
   engineBadge: $('engine-badge'),
   codecBadge: $('codec-badge'),
+  brandVer: $('brand-ver'),
 
   fps: $('fps'),
   bitrate: $('bitrate'),
@@ -93,6 +94,17 @@ const el = {
   resultMeta: $('result-meta'),
   btnOpenFile: $('btn-open-file'),
   btnConvert: $('btn-convert'),
+
+  // P3：语言 / 快捷键 / 一键分享 / 转码进度
+  uiLang: $('ui-lang'),
+  btnHotkey: $('btn-hotkey'),
+  btnHotkeyReset: $('btn-hotkey-reset'),
+  btnCopyFile: $('btn-copy-file'),
+  btnCopyPath: $('btn-copy-path'),
+  btnOpenDirResult: $('btn-open-dir-result'),
+  convertProgress: $('convert-progress'),
+  convertProgressFill: $('convert-progress-fill'),
+  convertProgressText: $('convert-progress-text'),
 
   recDot: $('rec-dot'),
   timer: $('timer'),
@@ -156,7 +168,7 @@ function formatDuration(ms) {
 let toastHandle = null;
 function toast(message, isError = false) {
   if (toastHandle) clearTimeout(toastHandle);
-  el.toast.textContent = message;
+  el.toast.textContent = window.I18N ? window.I18N.tr(message) : message;
   el.toast.classList.toggle('err', !!isError);
   el.toast.hidden = false;
   requestAnimationFrame(() => el.toast.classList.add('show'));
@@ -168,8 +180,12 @@ function toast(message, isError = false) {
   }, isError ? 5200 : 3000);
 }
 
+/** 最近一次状态文案的中文原文，切语言时据此重绘 */
+let statusZh = '';
+
 function setStatus(text) {
-  el.statusText.textContent = text;
+  statusZh = text;
+  el.statusText.textContent = window.I18N ? window.I18N.tr(text) : text;
 }
 
 /* ------------------------------------------------------------------ 屏幕源 */
@@ -539,6 +555,30 @@ async function patchSettings(patch) {
   await window.api.saveSettings(patch);
 }
 
+/* ------------------------------------------------------------------ 提示音 */
+// 倒计时的"滴"与开始录制的"叮"都用 WebAudio 现场合成，不依赖外部音频文件，
+// 打包时也不用多带资源；音频设备缺失时静默降级，绝不因为发声失败卡住录制。
+let toneCtx = null;
+
+function playTone(freq, duration = 0.12, volume = 0.06) {
+  try {
+    if (!toneCtx) toneCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (toneCtx.state === 'suspended') toneCtx.resume();
+    const osc = toneCtx.createOscillator();
+    const gain = toneCtx.createGain();
+    const now = toneCtx.currentTime;
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain).connect(toneCtx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  } catch {
+    /* 音频不可用时静默 */
+  }
+}
+
 /* ------------------------------------------------------------------ 倒计时 */
 function runCountdown(seconds) {
   return new Promise((resolve) => {
@@ -547,15 +587,21 @@ function runCountdown(seconds) {
     el.countdownOverlay.hidden = false;
     let remain = seconds;
     el.countdownNum.textContent = String(remain);
+    playTone(660, 0.1);
 
     const tick = setInterval(() => {
       remain -= 1;
       if (remain <= 0) {
         clearInterval(tick);
         el.countdownOverlay.hidden = true;
+        // 开录瞬间给一个上扬双音，明确"已经在录了"
+        playTone(1046, 0.14);
+        setTimeout(() => playTone(1318, 0.16), 130);
         resolve();
       } else {
         el.countdownNum.textContent = String(remain);
+        // 最后 3 秒换更高的音高，制造"马上开始"的紧迫感
+        playTone(remain <= 3 ? 920 : 660, 0.1);
       }
     }, 1000);
   });
@@ -766,6 +812,8 @@ async function finalizeSessionAfterError(message) {
   } catch (err) {
     dlog('end after error failed: ' + (err?.message || err), 'error');
   }
+  // 记下本次录制时长：WebM 没有 Duration 元数据，转码进度条要拿它当分母
+  if (state.startedAt) state.lastDurationMs = Math.max(0, Date.now() - state.startedAt);
   stopTimer();
   await cleanupMedia();
   resetControls();
@@ -976,6 +1024,8 @@ async function stopRecording(options = {}) {
     toast('保存失败：' + (err?.message || err), true);
   }
 
+  // 记下本次录制时长：WebM 没有 Duration 元数据，转码进度条要拿它当分母
+  if (state.startedAt) state.lastDurationMs = Math.max(0, Date.now() - state.startedAt);
   stopTimer();
   await cleanupMedia();
   resetControls();
@@ -1148,22 +1198,37 @@ async function repairRecoveryParts() {
 }
 
 /* ------------------------------------------------------------------ 结果 */
+const I18N_TR = (text) => (window.I18N ? window.I18N.tr(text) : text);
+
+/** 结果栏两行文本单独成函数：切换界面语言时要能重绘 */
+function renderResultText(result) {
+  if (!result) return;
+  const segs =
+    Array.isArray(result.segments) && result.segments.length > 1 ? result.segments : null;
+  const first = segs ? segs[0] : result;
+  const totalSize = segs
+    ? segs.reduce((sum, s) => sum + (s.size || 0), 0)
+    : result.size || 0;
+
+  const name = segs
+    ? `${segs.length} 段 · ${first.fileName || first.filePath}`
+    : first.fileName || first.filePath;
+  const meta = segs
+    ? `共 ${segs.length} 段 · ${formatBytes(totalSize)} · 末段 ${segs[segs.length - 1].fileName || ''}`
+    : `${formatBytes(totalSize)} · ${first.filePath}`;
+
+  el.resultName.textContent = I18N_TR(name);
+  el.resultMeta.textContent = I18N_TR(meta);
+}
+
 async function showResult(result) {
   state.lastResult = result;
 
   const segs = Array.isArray(result.segments) ? result.segments : [];
   const multi = segs.length > 1;
   const first = multi ? segs[0] : result;
-  const totalSize = multi
-    ? segs.reduce((sum, s) => sum + (s.size || 0), 0)
-    : result.size || 0;
 
-  el.resultName.textContent = multi
-    ? `${segs.length} 段 · ${first.fileName || first.filePath}`
-    : first.fileName || first.filePath;
-  el.resultMeta.textContent = multi
-    ? `共 ${segs.length} 段 · ${formatBytes(totalSize)} · 末段 ${segs[segs.length - 1].fileName || ''}`
-    : `${formatBytes(totalSize)} · ${first.filePath}`;
+  renderResultText(result);
   el.resultBar.hidden = false;
 
   // 多段时按钮以首段为入口，其余同名 _partN 文件就在同一目录
@@ -1187,12 +1252,14 @@ async function convertToMp4(targetPath) {
   const original = el.btnConvert.textContent;
   el.btnConvert.textContent = segs ? `转码中 1/${list.length}` : '转码中…';
   setStatus(segs ? `ffmpeg 转码中…（1/${list.length}）` : 'ffmpeg 转码中…');
+  convertView.begin(list.length);
 
   const converted = [];
   const failed = [];
 
   try {
     for (let i = 0; i < list.length; i += 1) {
+      convertView.setIndex(i);
       if (segs) {
         el.btnConvert.textContent = `转码中 ${i + 1}/${list.length}`;
         setStatus(`ffmpeg 转码中…（${i + 1}/${list.length}）`);
@@ -1200,7 +1267,9 @@ async function convertToMp4(targetPath) {
 
       let res = null;
       try {
-        res = await window.api.convertToMp4(list[i]);
+        // 多段时按时长均摊，单段直接用总时长
+        const perSegUs = Math.round(((state.lastDurationMs || 0) * 1000) / Math.max(1, list.length));
+        res = await window.api.convertToMp4(list[i], perSegUs);
       } catch (err) {
         res = { ok: false, reason: err?.message || String(err) };
       }
@@ -1256,10 +1325,210 @@ async function convertToMp4(targetPath) {
   } finally {
     el.btnConvert.disabled = false;
     el.btnConvert.textContent = original;
+    convertView.finish();
   }
 }
 
 /* ------------------------------------------------------------------ 事件 */
+/* ==================================================================== P3 */
+/** 转码进度条：主进程推来单文件百分比，这里按段数折算成整体进度 */
+const convertView = {
+  index: 0,
+  total: 1,
+  visible: false,
+  begin(total) {
+    this.total = Math.max(1, Number(total) || 1);
+    this.index = 0;
+    this.visible = true;
+    el.convertProgress.hidden = false;
+    this.render(0);
+  },
+  setIndex(i) {
+    this.index = Math.max(0, Number(i) || 0);
+    this.render(0);
+  },
+  onProgress(percent) {
+    this.render(Number(percent) || 0);
+  },
+  render(percent) {
+    if (!this.visible) return;
+    const one = Math.max(0, Math.min(100, percent));
+    const overall = ((this.index + one / 100) / this.total) * 100;
+    el.convertProgressFill.style.width = `${Math.max(0, Math.min(100, overall)).toFixed(1)}%`;
+    el.convertProgressText.textContent = `${Math.round(overall)}%`;
+  },
+  finish() {
+    this.render(100);
+    setTimeout(() => {
+      this.visible = false;
+      el.convertProgress.hidden = true;
+      el.convertProgressFill.style.width = '0%';
+      el.convertProgressText.textContent = '0%';
+    }, 900);
+  }
+};
+
+/* -------------------------------------------------- 快捷键（可自定义） */
+const DEFAULT_HOTKEY = 'CommandOrControl+Shift+F9';
+let hotkeyAccel = DEFAULT_HOTKEY;
+let hotkeyCapturing = false;
+
+function accelLabel(accel) {
+  return String(accel || '')
+    .replace('CommandOrControl', 'Ctrl')
+    .replace('Control', 'Ctrl');
+}
+
+function renderHotkey() {
+  const text = hotkeyCapturing ? '请按下新的组合键…' : accelLabel(hotkeyAccel);
+  el.btnHotkey.textContent = I18N_TR(text);
+  el.btnHotkey.classList.toggle('capturing', hotkeyCapturing);
+  const hint = document.querySelector('.hotkey-hint');
+  if (hint) hint.textContent = accelLabel(hotkeyAccel);
+}
+
+function keyFromEvent(e) {
+  const code = e.code || '';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (/^F\d{1,2}$/.test(code)) return code;
+  const named = {
+    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+    Semicolon: ';', Quote: "'", Backslash: '\\', Comma: ',',
+    Period: '.', Slash: '/', Backquote: '`', Space: 'Space',
+    Enter: 'Enter', Tab: 'Tab', Home: 'Home', End: 'End',
+    PageUp: 'PageUp', PageDown: 'PageDown', Insert: 'Insert', Delete: 'Delete',
+    ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right'
+  };
+  return named[code] || '';
+}
+
+function accelFromEvent(e) {
+  const key = keyFromEvent(e);
+  if (!key) return '';
+  // 至少要有一个 Ctrl / Alt，否则会跟普通打字抢键
+  if (!e.ctrlKey && !e.altKey) return '';
+  const parts = [];
+  if (e.ctrlKey) parts.push('CommandOrControl');
+  if (e.altKey) parts.push('Alt');
+  if (e.shiftKey) parts.push('Shift');
+  parts.push(key);
+  return parts.join('+');
+}
+
+async function applyHotkey(accel) {
+  const res = await window.api.setHotkey(accel);
+  if (res && res.ok) {
+    hotkeyAccel = res.hotkey;
+    toast('快捷键已更新');
+  } else {
+    hotkeyAccel = (res && res.hotkey) || hotkeyAccel;
+    toast('快捷键注册失败：' + ((res && res.reason) || ''), true);
+  }
+  renderHotkey();
+}
+
+function bindHotkeyCapture() {
+  el.btnHotkey.addEventListener('click', () => {
+    hotkeyCapturing = true;
+    renderHotkey();
+  });
+
+  // 捕获阶段拦下按键，避免在录制组合键时触发页面本身的快捷键
+  document.addEventListener('keydown', async (e) => {
+    if (!hotkeyCapturing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      hotkeyCapturing = false;
+      renderHotkey();
+      return;
+    }
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+    const accel = accelFromEvent(e);
+    if (!accel) {
+      toast('组合键至少要带 Ctrl 或 Alt', true);
+      return;
+    }
+    hotkeyCapturing = false;
+    await applyHotkey(accel);
+  }, true);
+
+  el.btnHotkeyReset.addEventListener('click', async () => {
+    hotkeyCapturing = false;
+    await applyHotkey(DEFAULT_HOTKEY);
+    toast('已恢复默认快捷键');
+  });
+}
+
+/* -------------------------------------------------- 一键分享 */
+function bindShare() {
+  const currentPath = () => (state.lastResult && state.lastResult.filePath) || '';
+
+  el.btnCopyFile.addEventListener('click', async () => {
+    const filePath = currentPath();
+    if (!filePath) return;
+    const res = await window.api.copyFileToClipboard(filePath);
+    if (res && res.ok) toast('已复制文件');
+    else toast('复制失败' + ((res && res.reason) ? `：${res.reason}` : ''), true);
+  });
+
+  el.btnCopyPath.addEventListener('click', async () => {
+    const filePath = currentPath();
+    if (!filePath) return;
+    const res = await window.api.copyText(filePath);
+    if (res && res.ok) toast('已复制路径');
+    else toast('复制失败', true);
+  });
+
+  el.btnOpenDirResult.addEventListener('click', () => {
+    window.api.revealOutput(currentPath() || null);
+  });
+}
+
+/* -------------------------------------------------- 界面语言 */
+function initLanguage() {
+  const systemLang = String(navigator.language || '').toLowerCase().startsWith('zh')
+    ? 'zh'
+    : 'en';
+  const pref = state.settings.language;
+  const effective = pref === 'zh' || pref === 'en' ? pref : systemLang;
+
+  el.uiLang.value = pref === 'zh' || pref === 'en' ? pref : 'auto';
+
+  if (window.I18N) {
+    window.I18N.init(effective);
+    // 切语言后，动态生成过的文本（状态、结果栏、快捷键）要按新语言重绘一次
+    window.I18N.onApply(() => {
+      renderHotkey();
+      if (statusZh) el.statusText.textContent = window.I18N.tr(statusZh);
+      renderResultText(state.lastResult);
+    });
+  }
+
+  el.uiLang.addEventListener('change', () => {
+    const next = el.uiLang.value;
+    const target = next === 'zh' || next === 'en' ? next : systemLang;
+    if (window.I18N) window.I18N.setLang(target);
+    // 存空串表示"跟随系统"，下次启动重新按系统语言决定
+    patchSettings({ language: next === 'auto' ? '' : next });
+  });
+}
+
+/* -------------------------------------------------- P3 统一初始化 */
+function initP3() {
+  hotkeyAccel = state.settings.hotkey || DEFAULT_HOTKEY;
+
+  initLanguage();
+  renderHotkey();
+  bindHotkeyCapture();
+  bindShare();
+
+  window.api.onConvertProgress((payload) => {
+    convertView.onProgress(payload && payload.percent);
+  });
+}
+
 function bindEvents() {
   el.btnRefresh.addEventListener('click', () => {
     if (state.recording) return toast('录制中无法刷新屏幕列表', true);
@@ -1475,6 +1744,16 @@ async function init() {
 
   await refreshSources();
   await populateMicDevices();
+
+  // P3：语言、快捷键、分享、转码进度。放在屏幕源枚举之后，语言快照才能带上最新提示语
+  initP3();
+
+  // 版本号以 package.json 为准，便于一眼判断当前跑的是不是最新构建
+  if (window.api.getVersion) {
+    window.api.getVersion().then((v) => {
+      if (v && el.brandVer) el.brandVer.textContent = 'v' + v;
+    }).catch(() => {});
+  }
 
   el.timer.textContent = '00:00:00';
   setStatus('就绪');

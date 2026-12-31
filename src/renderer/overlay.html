@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>overlay</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    user-select: none;
+    cursor: none;
+  }
+  #cv { position: fixed; inset: 0; display: block; }
+  #hud {
+    position: fixed;
+    top: 18px;
+    right: 18px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: rgba(13, 16, 21, 0.84);
+    border: 1px solid rgba(46, 230, 192, 0.55);
+    color: #e8f6f2;
+    font: 600 15px/1 "Cascadia Mono", Consolas, monospace;
+    letter-spacing: 0.6px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transition: opacity 0.18s ease;
+  }
+  #hud.on { opacity: 1; }
+  #hud .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #ff5470;
+    box-shadow: 0 0 8px #ff5470;
+    animation: pulse 1.1s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.25; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud"><span class="dot"></span><span id="hud-t">00:00</span></div>
+<script>
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const hud = document.getElementById('hud');
+  const hudT = document.getElementById('hud-t');
+
+  let W = 0;
+  let H = 0;
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cv.width = Math.floor(W * dpr);
+    cv.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+
+  function fmt(ms) {
+    const total = Math.floor(ms / 1000);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  window.overlayApi.onFrame((f) => {
+    ctx.clearRect(0, 0, W, H);
+
+    if (f.recording) {
+      hud.classList.add('on');
+      hudT.textContent = fmt(f.elapsed || 0);
+    } else {
+      hud.classList.remove('on');
+    }
+
+    for (const r of f.ripples || []) {
+      const p = Math.min(1, r.age / r.life);
+      const radius = 18 + p * 46;
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(46, 230, 192, ' + (0.75 * (1 - p)).toFixed(3) + ')';
+      ctx.lineWidth = 3 * (1 - p) + 0.6;
+      ctx.stroke();
+    }
+
+    const c = f.cursor;
+    if (c && c.x >= -40 && c.x <= W + 40 && c.y >= -40 && c.y <= H + 40) {
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(46, 230, 192, 0.16)';
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(46, 230, 192, 0.9)';
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.fill();
+    }
+  });
+</script>
+</body>
+</html>

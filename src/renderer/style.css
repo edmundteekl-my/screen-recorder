@@ -735,3 +735,78 @@ button:disabled { opacity: 0.38; cursor: not-allowed; }
 /* 录制中：预览区整体降透明度，提示不可用 */
 .preview-wrap.disabled { opacity: 0.45; }
 
+
+
+/* ==========================================================================
+   P3：语言切换 / 快捷键 / 一键分享 / 转码进度
+   ========================================================================== */
+
+/* 语言选择：与 ghost 按钮同高，避免顶栏高度抖动 */
+.lang-select {
+  height: 30px;
+  padding: 0 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.lang-select:hover { color: var(--text); border-color: var(--border-hi); }
+.lang-select option { background: var(--bg-elev-2); color: var(--text); }
+
+/* 快捷键录制按钮：等宽字体显示组合键，点击后进入"请按组合键"状态 */
+.hotkey-btn {
+  min-width: 150px;
+  font-family: var(--mono);
+  letter-spacing: 0.4px;
+}
+.hotkey-btn.capturing {
+  color: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(46, 230, 192, 0.14);
+}
+
+/* 结果栏：分享按钮 + 进度条各占一行，不影响原有单行布局 */
+#result-bar { flex-wrap: wrap; }
+
+.result-share {
+  display: flex;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.convert-progress {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+.convert-progress[hidden] { display: none; }
+
+.convert-progress-track {
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.convert-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-dim), var(--accent));
+  box-shadow: 0 0 10px rgba(46, 230, 192, 0.5);
+  transition: width 0.2s ease;
+}
+.convert-progress-text {
+  flex: 0 0 auto;
+  min-width: 44px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--accent);
+}
